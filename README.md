@@ -1,5 +1,9 @@
 # Liberty
 
+> **This fork** adds performance work for Apple Silicon Macs on top of
+> [Funkapppeee/liberty](https://github.com/Funkapppeee/liberty), which is where the engine comes from.
+> What changed, what is measured and what is not: [docs/macos.md](docs/macos.md).
+
 A game engine written from scratch in Rust (on [Bevy](https://bevyengine.org)) that loads **your own
 copy** of Grand Theft Auto IV and plays it: the city, traffic, pedestrians, Niko on foot and in
 cars, weapons, sound, time of day.
