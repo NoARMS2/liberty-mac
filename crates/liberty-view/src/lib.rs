@@ -17,6 +17,7 @@ pub mod hud;
 pub mod sky;
 pub mod lights;
 pub mod looklock;
+pub mod onepass;
 pub mod ped;
 pub mod pedanim;
 pub mod peds;
@@ -250,6 +251,7 @@ pub fn run_with(extend: impl FnOnce(&mut App)) -> Result<()> {
     })
     .add_plugins(FrameTimeDiagnosticsPlugin::default())
     .add_plugins(grade::GradePlugin)
+    .add_plugins(onepass::OnePassPlugin)
     .add_plugins(sky::SkyPlugin)
     .insert_resource(ClearColor(SKY))
     .insert_resource(AmbientLight { brightness: 600.0, ..default() })
