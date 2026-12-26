@@ -925,6 +925,67 @@ impl RagdollSim {
     }
 }
 
+/// The joint angles inside `limits` whose rotation, between `before` and `after`, points `along`
+/// closest to `dir`: a coarse grid, then two finer passes around the best. Starts from `best`.
+fn closest_aim(before: Quat, after: Quat, along: Vec3, dir: Vec3, limits: [[f32; 2]; 3], mut best: [f32; 3]) -> [f32; 3] {
+    const N: usize = 6;
+    /// More than the quick score can be off by.
+    const SLACK: f32 = 1.0e-4;
+    let exact = |a: [f32; 3]| ((before * from_joint_angles(a) * after) * along).dot(dir);
+    let mut best_dot = exact(best);
+    // The score of a whole grid is a quadratic form in the joint's quaternion (x, y, z, w):
+    // (q u) . t = (w^2 - |r|^2) u.t + 2 (r.u)(r.t) + 2 w r.(u x t). That finds the few points that
+    // could be the best, and only those are worked out in full.
+    let (u, t) = (after * along, before.inverse() * dir);
+    let (ut, cross) = (u.dot(t), u.cross(t));
+    let mut span = limits.map(|[lo, hi]| (hi - lo) * 0.5);
+    let mut centre = limits.map(|[lo, hi]| (lo + hi) * 0.5);
+    let mut scores: Vec<f32> = Vec::with_capacity((2 * N + 1).pow(3));
+    for _pass in 0..3 {
+        // each axis's grid angles, with the sine of half of each
+        let grid = [0usize, 1, 2].map(|k| {
+            let n = if span[k] > 0.0 { N as i32 } else { 0 };
+            (-n..=n)
+                .map(|s| {
+                    let a = (centre[k] + span[k] * s as f32 / N as f32).clamp(limits[k][0], limits[k][1]);
+                    (a, (a * 0.5).sin())
+                })
+                .collect::<Vec<_>>()
+        });
+        scores.clear();
+        let mut top = best_dot;
+        for &(_, x) in &grid[0] {
+            for &(_, y) in &grid[1] {
+                for &(_, z) in &grid[2] {
+                    let r = Vec3::new(x, y, z);
+                    let r2 = r.length_squared();
+                    let w2 = (1.0 - r2).max(0.0);
+                    let d = ((w2 - r2) * ut + 2.0 * r.dot(u) * r.dot(t) + 2.0 * w2.sqrt() * r.dot(cross)) / (w2 + r2);
+                    top = top.max(d);
+                    scores.push(d);
+                }
+            }
+        }
+        let mut score = scores.iter();
+        for &(x, _) in &grid[0] {
+            for &(y, _) in &grid[1] {
+                for &(z, _) in &grid[2] {
+                    if score.next().is_some_and(|&s| s >= top - SLACK) {
+                        let d = exact([x, y, z]);
+                        if d > best_dot {
+                            best_dot = d;
+                            best = [x, y, z];
+                        }
+                    }
+                }
+            }
+        }
+        centre = best;
+        span = span.map(|s| s / 4.0);
+    }
+    best
+}
+
 fn outer(a: DVec3, b: DVec3) -> DMat3 {
     DMat3::from_cols(a * b.x, a * b.y, a * b.z)
 }
@@ -1367,37 +1428,12 @@ impl RagdollSim {
         // The skeleton's limits lock or halve axes the free aim needs, so clamping `v` can lose the
         // aim entirely. Instead search the joint's allowed range for the pose whose upper arm points
         // closest to `dir` (coarse grid, then two finer passes around the best).
-        let aim_of = |a: [f32; 3]| (w1.rotation * from_joint_angles(a) * p.frame2.rotation.inverse()) * (Vec3::Z * p.along);
-        let range = |k: usize| p.limits[k].unwrap_or([0.0, 0.0]);
-        let mut best = [0.0f32; 3];
-        for k in 0..3 {
-            best[k] = v[k].clamp(range(k)[0], range(k)[1]);
-        }
-        let mut best_dot = aim_of(best).dot(dir);
-        let mut span = [0usize, 1, 2].map(|k| (range(k)[1] - range(k)[0]) * 0.5);
-        let mut centre = [0usize, 1, 2].map(|k| (range(k)[0] + range(k)[1]) * 0.5);
-        for _pass in 0..3 {
-            const N: i32 = 6;
-            let n = |k: usize| if span[k] > 0.0 { N } else { 0 };
-            for i in -n(0)..=n(0) {
-                for j in -n(1)..=n(1) {
-                    for l in -n(2)..=n(2) {
-                        let mut a = [0.0f32; 3];
-                        for (k, s) in [i, j, l].into_iter().enumerate() {
-                            let [lo, hi] = range(k);
-                            a[k] = (centre[k] + span[k] * s as f32 / N as f32).clamp(lo, hi);
-                        }
-                        let d = aim_of(a).dot(dir);
-                        if d > best_dot {
-                            best_dot = d;
-                            best = a;
-                        }
-                    }
-                }
-            }
-            centre = best;
-            span = span.map(|s| s / 4.0);
-        }
+        let rest = p.frame2.rotation.inverse();
+        let along = Vec3::Z * p.along;
+        let limits = p.limits.map(|l| l.unwrap_or([0.0, 0.0]));
+        let start = [0usize, 1, 2].map(|k| v[k].clamp(limits[k][0], limits[k][1]));
+        let aim_of = |a: [f32; 3]| (w1.rotation * from_joint_angles(a) * rest) * along;
+        let best = closest_aim(w1.rotation, rest, along, dir, limits, start);
         let v = best;
         for k in 0..3 {
             if let Some([lo, hi]) = p.limits[k] {
