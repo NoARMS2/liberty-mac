@@ -400,11 +400,21 @@ pub fn apply_time(
         f.falloff = FogFalloff::Linear { start: fog_start, end: far.max(fog_start + 500.0) };
     }
 
-    if let Some(w) = tc.water.as_ref().and_then(|h| materials.get_mut(h)) {
+    if let Some(h) = tc.water.as_ref() {
         // the table's water colour is the shader's dark base (reflections come on top in GTA);
         // unlit, it reads black — keep our tuned teal and dim it with the daylight
-        let c = LinearRgba::rgb(0.10, 0.29, 0.36) * (0.2 + 0.8 * brightness);
-        w.base_color = Color::LinearRgba(LinearRgba { alpha: 0.92, ..c });
+        let c = LinearRgba { alpha: 0.92, ..LinearRgba::rgb(0.10, 0.29, 0.36) * (0.2 + 0.8 * brightness) };
+        // Only when it moves by a visible step: touching one StandardMaterial makes Bevy look up
+        // the material of every mesh in the city again that frame.
+        let stale = materials.get(h).is_some_and(|w| {
+            let have = w.base_color.to_linear();
+            [(have.red, c.red), (have.green, c.green), (have.blue, c.blue)].iter().any(|(a, b)| (a - b).abs() > 0.001)
+        });
+        if stale {
+            if let Some(w) = materials.get_mut(h) {
+                w.base_color = Color::LinearRgba(c);
+            }
+        }
     }
 }
 
