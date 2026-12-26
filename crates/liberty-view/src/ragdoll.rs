@@ -844,7 +844,8 @@ impl RagdollSim {
     pub fn step<'a>(&mut self, def: &RagdollDef, dt: f32, chunks: impl IntoIterator<Item = &'a ChunkCollision> + Clone, cars: &[CarBox]) {
         self.refresh_world(chunks);
         self.age += dt;
-        self.accumulator = (self.accumulator + dt).min(4.0 / HZ);
+        // up to 50 ms a frame, as for cars and peds: past that he falls in slow motion
+        self.accumulator = (self.accumulator + dt).min(6.0 / HZ);
         let mut touching = 0;
         while self.accumulator >= 1.0 / HZ {
             self.accumulator -= 1.0 / HZ;

@@ -302,7 +302,9 @@ pub fn fire(
 ) {
     let _slow = crate::SlowGuard::new("weapon::fire");
     let dt = time.delta_secs().min(0.05);
-    armed.cooldown = (armed.cooldown - dt).max(0.0);
+    // what's left of the frame once the gun is ready again counts toward the next shot: dropped, a
+    // held trigger fires slower the lower the frame rate
+    armed.cooldown = if armed.cooldown > 0.0 { armed.cooldown - dt } else { 0.0 };
     armed.kick = (armed.kick - dt / 0.12).max(0.0);
     let Some(i) = armed.weapon else { return };
     let w = &weapons.0[i];
@@ -337,7 +339,7 @@ pub fn fire(
     }
     let (Ok(cam), Ok(me)) = (cam.single(), player.single()) else { return };
     armed.clip.insert(i, left - 1);
-    armed.cooldown = w.info.time_between_shots_ms / 1000.0;
+    armed.cooldown += w.info.time_between_shots_ms / 1000.0;
     armed.kick = 1.0;
     armed.shots += 1;
 
