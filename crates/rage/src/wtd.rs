@@ -58,6 +58,40 @@ impl Texture {
     pub fn level0(&self) -> &[u8] {
         &self.data[..self.format.level0_len(self.width as usize, self.height as usize)]
     }
+
+    /// Does any texel, at any mip level, have an alpha under `floor`? If not, cutting this texture
+    /// out at a lower alpha than that can't remove a thing: filtering only mixes texels. Formats
+    /// without stored alpha never do.
+    pub fn alpha_below(&self, floor: u8) -> bool {
+        match self.format {
+            Format::Dxt3 => self.data.chunks_exact(16).any(|b| b[..8].iter().any(|x| (x & 15) * 17 < floor || (x >> 4) * 17 < floor)),
+            Format::Dxt5 => self.data.chunks_exact(16).any(|b| dxt5_alpha_below(b, floor)),
+            Format::Argb8 => self.data.chunks_exact(4).any(|p| p[3] < floor),
+            Format::Dxt1 | Format::L8 => false,
+        }
+    }
+}
+
+/// A DXT5 block's alpha: two end values, then a 3-bit index per texel into the steps between them
+/// (eight steps, or six plus plain 0 and 255 when the first end isn't the larger).
+fn dxt5_alpha_below(b: &[u8], floor: u8) -> bool {
+    let (a0, a1) = (b[0] as u32, b[1] as u32);
+    if a0 > a1 && a1 >= floor as u32 {
+        return false;
+    }
+    let bits = b[2..8].iter().rev().fold(0u64, |v, &x| v << 8 | x as u64);
+    (0..16).any(|t| {
+        let k = (bits >> (3 * t) & 7) as u32;
+        let a = match k {
+            0 => a0,
+            1 => a1,
+            _ if a0 > a1 => ((8 - k) * a0 + (k - 1) * a1) / 7,
+            6 => 0,
+            7 => 255,
+            _ => ((6 - k) * a0 + (k - 1) * a1) / 5,
+        };
+        a < floor as u32
+    })
 }
 
 /// Byte length of mip levels 0..levels.
@@ -108,4 +142,38 @@ pub fn read_at(res: &Resource, root: u32) -> Result<Vec<Texture>> {
         out.push(Texture { name, width, height, format, levels, data });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dxt5(a0: u8, a1: u8, index: u64) -> Texture {
+        let bits = (0..16).fold(0u64, |v, t| v | index << (3 * t));
+        let mut data = vec![a0, a1];
+        data.extend(&bits.to_le_bytes()[..6]);
+        data.extend([0; 8]);
+        Texture { name: String::new(), width: 4, height: 4, format: Format::Dxt5, levels: 1, data }
+    }
+
+    #[test]
+    fn dxt5_alpha() {
+        assert!(!dxt5(255, 200, 7).alpha_below(136));
+        assert!(!dxt5(255, 0, 0).alpha_below(136), "the low end isn't used");
+        assert!(dxt5(255, 0, 1).alpha_below(136));
+        assert!(!dxt5(255, 0, 2).alpha_below(136), "218");
+        assert!(dxt5(255, 0, 5).alpha_below(136), "109");
+        assert!(dxt5(200, 255, 6).alpha_below(136), "index 6 is plain 0");
+        assert!(!dxt5(200, 255, 7).alpha_below(136), "index 7 is plain 255");
+    }
+
+    #[test]
+    fn dxt3_alpha() {
+        let mut t = dxt5(0xFF, 0xFF, 7);
+        t.format = Format::Dxt3;
+        t.data[..8].fill(0xFF);
+        assert!(!t.alpha_below(136));
+        t.data[3] = 0x7F;
+        assert!(t.alpha_below(136));
+    }
 }

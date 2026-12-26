@@ -180,6 +180,10 @@ pub struct BuiltModel {
     pub lights: Vec<rage::drawable::Light>,
 }
 
+/// A texture whose alpha never goes under this has no holes at the 0.5 cut-off (128, and a little for
+/// the GPU's rounding when it filters).
+const SOLID_ALPHA: u8 = 136;
+
 /// Everything a batch of models needs, built off the main thread.
 pub struct Built {
     pub models: Vec<(u32, BuiltModel)>,
@@ -212,52 +216,50 @@ pub fn build_models(
     }
 
     let mut images: HashMap<ImageKey, Image> = HashMap::new();
+    let mut holes: HashMap<ImageKey, bool> = HashMap::new();
     let mut models = Vec::with_capacity(drawables.len());
     for (h, d) in &drawables {
         let embedded: HashMap<String, &Texture> =
             d.textures.iter().map(|t| (t.name.to_ascii_lowercase(), t)).collect();
         let chain = &chains[h];
-        // A texture by name: embedded in the model, else along its pack chain. Normal maps are
-        // uploaded as data (linear), colour and specular maps as sRGB.
-        let mut find = |name: Option<&String>, linear: bool| -> Option<(ImageKey, Format)> {
+        // A texture by name: embedded in the model, else along its pack chain.
+        let locate = |name: Option<&String>| -> Option<(ImageKey, &Texture)> {
             let name = name?;
-            let upload = |t: &Texture| if linear { assets::gpu_image_linear(t) } else { assets::gpu_image(t) };
             if let Some(t) = embedded.get(name) {
-                let key = ImageKey { pack: format!("@{h:08x}"), name: name.clone() };
-                if !have_images.contains(&key) {
-                    images.entry(key.clone()).or_insert_with(|| upload(t));
-                }
-                return Some((key, t.format));
+                return Some((ImageKey { pack: format!("@{h:08x}"), name: name.clone() }, *t));
             }
-            chain.iter().find_map(|pack| {
-                let t = packs.get(pack)?.get(name)?;
-                let key = ImageKey { pack: pack.clone(), name: name.clone() };
-                if !have_images.contains(&key) {
-                    images.entry(key.clone()).or_insert_with(|| upload(t));
-                }
-                Some((key, t.format))
-            })
+            chain.iter().find_map(|pack| Some((ImageKey { pack: pack.clone(), name: name.clone() }, packs.get(pack)?.get(name)?)))
         };
-        // Per shader: its textures, and the diffuse texture's format (for the alpha mode).
-        let shader_tex: Vec<(MatKey, Option<Format>)> = d
+        // Normal maps are uploaded as data (linear), colour and specular maps as sRGB.
+        let mut upload = |(key, t): (ImageKey, &Texture), linear: bool| -> ImageKey {
+            if !have_images.contains(&key) {
+                images.entry(key.clone()).or_insert_with(|| if linear { assets::gpu_image_linear(t) } else { assets::gpu_image(t) });
+            }
+            key
+        };
+        // Per shader: its textures, and whether the diffuse one has holes to cut out. Many textures
+        // in the formats with alpha have none; drawn as plain opaque they look the same and cost
+        // the GPU less (it can skip what's hidden behind them, and their shadows need no texture).
+        let shader_tex: Vec<(MatKey, bool)> = d
             .shaders
             .iter()
             .map(|s| {
-                let diffuse = find(s.diffuse.as_ref(), false);
-                let normal = find(s.normal.as_ref(), true).map(|(k, _)| k);
-                let specular = find(s.specular.as_ref(), false).map(|(k, _)| k);
-                (MatKey { diffuse: diffuse.as_ref().map(|(k, _)| k.clone()), normal, specular }, diffuse.map(|(_, f)| f))
+                let diffuse = locate(s.diffuse.as_ref());
+                let cut = diffuse.as_ref().is_some_and(|(k, t)| {
+                    matches!(t.format, Format::Dxt3 | Format::Dxt5) && *holes.entry(k.clone()).or_insert_with(|| t.alpha_below(SOLID_ALPHA))
+                });
+                let diffuse = diffuse.map(|t| upload(t, false));
+                let normal = locate(s.normal.as_ref()).map(|t| upload(t, true));
+                let specular = locate(s.specular.as_ref()).map(|t| upload(t, false));
+                (MatKey { diffuse, normal, specular }, cut)
             })
             .collect();
         let parts = d
             .meshes
             .iter()
             .map(|m| {
-                let (key, format) = shader_tex.get(m.shader).cloned().unwrap_or_default();
-                let alpha = match format {
-                    Some(Format::Dxt3 | Format::Dxt5) => AlphaMode::Mask(0.5),
-                    _ => AlphaMode::Opaque,
-                };
+                let (key, cut) = shader_tex.get(m.shader).cloned().unwrap_or_default();
+                let alpha = if cut { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque };
                 let glow = d.shaders.get(m.shader).map_or(assets::Glow::None, |s| assets::Glow::from_shader(&s.name, s.emissive));
                 if glow != assets::Glow::None && std::env::var("LIBERTY_GLOW_DEBUG").is_ok() && !m.colors.is_empty() {
                     let n = m.colors.len() as f32;
@@ -268,6 +270,9 @@ pub fn build_models(
             })
             .collect();
         models.push((*h, BuiltModel { parts, lights: d.lights.clone() }));
+    }
+    if !holes.is_empty() {
+        info!("cut-out textures: {} of {} with an alpha channel have holes", holes.values().filter(|h| **h).count(), holes.len());
     }
     Ok(Built {
         missing_models: hashes.len() - drawables.len(),
