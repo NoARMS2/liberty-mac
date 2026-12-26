@@ -9,12 +9,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use bevy::audio::Volume;
 use bevy::prelude::*;
+use bevy::tasks::futures_lite::future;
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use rage::Key;
-use rage::audio::{Banks, Sounds};
+use rage::audio::{Banks, Layer, Sounds};
 use rage::placement::hash;
 
 use crate::Fly;
@@ -49,13 +52,16 @@ pub struct Footsteps {
 
 #[derive(Resource)]
 pub struct Sfx {
-    sounds: Sounds,
+    sounds: Arc<Sounds>,
     /// game.dat16: each object's sound references, in order.
     game: HashMap<String, Vec<u32>>,
     /// A car model's audio object is named by its vehicles.ide game name (perennial2 -> PEREN2,
     /// moonbeam -> MOONB), not its model name: model -> game name.
     car_objects: HashMap<String, String>,
-    banks: Banks,
+    /// Behind a lock for the background threads that mix from them (`mix_later`).
+    banks: Arc<Mutex<Banks>>,
+    /// Sounds being mixed, and the source each will become.
+    mixing: Vec<(Handle<AudioSource>, Task<Vec<u8>>)>,
     cats: rage::audio::Categories,
     seed: u32,
     /// Scripted test runs (LIBERTY_NO_INPUT) stay silent; LIBERTY_SOUND_DEBUG logs what would play.
@@ -83,10 +89,11 @@ impl Sfx {
             .map(|d| (d.model.to_ascii_lowercase(), d.game_name.to_ascii_uppercase()))
             .collect();
         Ok(Sfx {
-            sounds,
+            sounds: Arc::new(sounds),
             game,
             car_objects,
-            banks: Banks::new(root, key),
+            banks: Arc::new(Mutex::new(Banks::new(root, key))),
+            mixing: Vec::new(),
             cats: rage::audio::Categories::load(root)?,
             seed: 0x2545_F491,
             muted: std::env::var("LIBERTY_NO_INPUT").is_ok() && volume.is_none(),
@@ -194,6 +201,14 @@ pub fn play(
     cam: Query<&GlobalTransform, With<Camera3d>>,
 ) {
     let _slow = crate::SlowGuard::new("sound::play");
+    // what the background threads have finished mixing can start
+    sfx.mixing.retain_mut(|(source, task)| match future::block_on(future::poll_once(task)) {
+        Some(wav) => {
+            sources.insert(source.id(), AudioSource { bytes: wav.into() });
+            false
+        }
+        None => true,
+    });
     for e in events.read() {
         let (mut gain, mut pan) = (e.volume, e.pan);
         if let (Some(at), Ok(c)) = (e.at, cam.single()) {
@@ -206,7 +221,7 @@ pub fn play(
             continue;
         }
         let (attack, _) = sfx.sounds.attack_release(e.sound);
-        let Sfx { sounds, banks, seed, muted, volume, .. } = &mut *sfx;
+        let Sfx { sounds, seed, muted, volume, .. } = &mut *sfx;
         let mut pick = || {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 17;
@@ -220,23 +235,24 @@ pub fn play(
         if *muted {
             continue;
         }
-        let Some(mut mixed) = rage::audio::mix(&layers, sounds, banks) else { continue };
-        if pan != 0.0 {
-            let (l, r) = (1.0 - 0.7 * pan.max(0.0), 1.0 + 0.7 * pan.min(0.0));
-            for f in mixed.chunks_exact_mut(2) {
-                f[0] = (f[0] as f32 * l) as i16;
-                f[1] = (f[1] as f32 * r) as i16;
+        let volume = *volume;
+        let source = sfx.mix_later(layers, &sources, move |mixed| {
+            if pan != 0.0 {
+                let (l, r) = (1.0 - 0.7 * pan.max(0.0), 1.0 + 0.7 * pan.min(0.0));
+                for f in mixed.chunks_exact_mut(2) {
+                    f[0] = (f[0] as f32 * l) as i16;
+                    f[1] = (f[1] as f32 * r) as i16;
+                }
             }
-        }
-        // its attack: a linear rise over the first `attack` s (the mix is 44.1 kHz stereo)
-        let rise = (attack * 44_100.0) as usize;
-        for (i, f) in mixed.chunks_exact_mut(2).take(rise).enumerate() {
-            let k = i as f32 / rise as f32;
-            f[0] = (f[0] as f32 * k) as i16;
-            f[1] = (f[1] as f32 * k) as i16;
-        }
-        let source = sources.add(AudioSource { bytes: rage::audio::wav_stereo(&mixed).into() });
-        commands.spawn((AudioPlayer::new(source), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(gain * MASTER * *volume))));
+            // its attack: a linear rise over the first `attack` s (the mix is 44.1 kHz stereo)
+            let rise = (attack * 44_100.0) as usize;
+            for (i, f) in mixed.chunks_exact_mut(2).take(rise).enumerate() {
+                let k = i as f32 / rise as f32;
+                f[0] = (f[0] as f32 * k) as i16;
+                f[1] = (f[1] as f32 * k) as i16;
+            }
+        });
+        commands.spawn((AudioPlayer::new(source), PlaybackSettings::DESPAWN.with_volume(Volume::Linear(gain * MASTER * volume))));
     }
 }
 
@@ -270,9 +286,9 @@ impl Sfx {
         self.game.get(&object).or_else(|| self.game.get(&model.to_ascii_uppercase()))?.iter().copied().find(|h| self.sounds.sounds.get(h).is_some_and(|s| s.name.ends_with(suffix)))
     }
 
-    /// Several sounds mixed into one buffer.
-    fn mixed(&mut self, ids: &[u32]) -> Option<Vec<i16>> {
-        let Sfx { sounds, banks, seed, .. } = self;
+    /// Several sounds mixed into one, for a loop. None when they have no layers.
+    fn mixed(&mut self, ids: &[u32], sources: &Assets<AudioSource>) -> Option<Handle<AudioSource>> {
+        let Sfx { sounds, seed, .. } = self;
         let mut pick = || {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 17;
@@ -280,7 +296,24 @@ impl Sfx {
             (*seed >> 8) as f32 / (1u32 << 24) as f32
         };
         let layers: Vec<_> = ids.iter().flat_map(|&id| sounds.layers(id, &mut pick)).collect();
-        rage::audio::mix(&layers, sounds, banks)
+        (!layers.is_empty()).then(|| self.mix_later(layers, sources, |_| {}))
+    }
+
+    /// Mix layers on a background thread: reading a bank from the disk the first time, decoding and
+    /// resampling would hold up the frame. The source is empty until then, and a player given it
+    /// waits for it. `shape` has the last word on the samples (interleaved stereo).
+    fn mix_later(&mut self, layers: Vec<Layer>, sources: &Assets<AudioSource>, shape: impl FnOnce(&mut Vec<i16>) + Send + 'static) -> Handle<AudioSource> {
+        let (sounds, banks) = (self.sounds.clone(), self.banks.clone());
+        let task = AsyncComputeTaskPool::get().spawn(async move {
+            let mixed = rage::audio::mix(&layers, &sounds, &mut banks.lock().unwrap_or_else(|e| e.into_inner()));
+            // no wave found: a blink of silence, so its player still ends
+            let mut mixed = mixed.filter(|m| !m.is_empty()).unwrap_or_else(|| vec![0; 64]);
+            shape(&mut mixed);
+            rage::audio::wav_stereo(&mixed)
+        });
+        let source = sources.reserve_handle();
+        self.mixing.push((source.clone(), task));
+        source
     }
 }
 
@@ -293,7 +326,7 @@ pub fn engine(
     fly: Query<&Fly>,
     cars: Query<&Car>,
     mut loops: Query<(Entity, &EngineLoop, Option<&mut AudioSink>), Without<FadeOut>>,
-    mut sources: ResMut<Assets<AudioSource>>,
+    sources: Res<Assets<AudioSource>>,
     mut play: EventWriter<PlaySfx>,
 ) {
     let _slow = crate::SlowGuard::new("sound::engine");
@@ -318,8 +351,7 @@ pub fn engine(
                 if sfx.muted {
                     continue;
                 }
-                if let Some(m) = sfx.mixed(&ids) {
-                    let source = sources.add(AudioSource { bytes: rage::audio::wav_stereo(&m).into() });
+                if let Some(source) = sfx.mixed(&ids, &sources) {
                     commands.spawn((AudioPlayer::new(source), PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)), EngineLoop(layer)));
                 }
             }
@@ -542,7 +574,7 @@ pub fn traffic_engines(
     cam: Query<&GlobalTransform, With<Camera3d>>,
     cars: Query<(Entity, &Transform, &Car, &crate::traffic::Traffic)>,
     mut sinks: Query<(&ChildOf, &mut TrafficLoop, &mut bevy::audio::SpatialAudioSink), Without<FadeOut>>,
-    mut sources: ResMut<Assets<AudioSource>>,
+    sources: Res<Assets<AudioSource>>,
 ) {
     let _slow = crate::SlowGuard::new("sound::traffic_engines");
     let dt = time.delta_secs();
@@ -574,7 +606,7 @@ pub fn traffic_engines(
                 Some(s) => s.clone(),
                 None => {
                     let ids: Vec<u32> = ["_ENGINE_LOW", "_EXHAUST_LOW"].iter().filter_map(|s| sfx.car_sound(model, s)).collect();
-                    let s = sfx.mixed(&ids).map(|m| (sources.add(AudioSource { bytes: rage::audio::wav_stereo(&m).into() }), ids[0]));
+                    let s = sfx.mixed(&ids, &sources).map(|source| (source, ids[0]));
                     state.cache.insert(model.to_string(), s.clone());
                     s
                 }
