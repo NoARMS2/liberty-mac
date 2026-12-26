@@ -297,17 +297,18 @@ pub fn spawn_player(
 ) {
     let d = &data.0;
     let parts: Vec<&Drawable> = d.parts.iter().collect();
-    let (root, joints) = build_rig(
-        &mut commands,
-        &mut meshes,
-        &mut materials,
-        &mut images,
-        &mut bindposes,
-        &d.skeleton,
-        &parts,
-        &|n: &str| d.textures.get(n),
-        "Niko",
-    );
+    skin_check(&d.skeleton, &parts);
+    let mut uploaded: HashMap<(&str, bool), Handle<Image>> = HashMap::new();
+    let drawn: Vec<RigPart> = parts
+        .iter()
+        .flat_map(|p| {
+            rig_parts(&mut meshes, &mut materials, p, &|n: &str| d.textures.get(n), &mut |t, linear| {
+                uploaded.entry((t.name.as_str(), linear)).or_insert_with(|| images.add(if linear { assets::gpu_image_linear(t) } else { assets::gpu_image(t) })).clone()
+            })
+        })
+        .collect();
+    let inverse = bindposes.add(rig_bindposes(&d.skeleton));
+    let (root, joints) = spawn_rig(&mut commands, &d.skeleton, &inverse, &drawn, "Niko");
 
     commands.entity(root).insert(Player {
         active: false,
@@ -1558,19 +1559,111 @@ fn orbit_camera(
     cam_t.look_at(head, Vec3::Y);
 }
 
-/// Build a skinned ped under a new (hidden) root entity: joints from `skeleton`, and every mesh of
-/// `parts` skinned to them, textured through `texture` (so callers can swap texture variants).
-/// Returns the root and, per skeleton bone: (joint entity, rest local transform, rest global rot).
-#[allow(clippy::too_many_arguments)]
-pub fn build_rig<'a>(
-    commands: &mut Commands,
+/// One mesh of a ped, ready to draw.
+#[derive(Clone)]
+pub struct RigPart {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    skinned: bool,
+}
+
+/// Each bone's rest transform in the rig's space, parents before children as stored.
+fn rest_globals(skeleton: &[Bone]) -> Vec<Mat4> {
+    let mut global: Vec<Mat4> = Vec::with_capacity(skeleton.len());
+    for b in skeleton {
+        let parent = b.parent.map_or(Mat4::IDENTITY, |p| global[p]);
+        global.push(parent * bone_local(b).compute_matrix());
+    }
+    global
+}
+
+pub fn rig_bindposes(skeleton: &[Bone]) -> SkinnedMeshInverseBindposes {
+    SkinnedMeshInverseBindposes::from(rest_globals(skeleton).iter().map(|m| m.inverse()).collect::<Vec<_>>())
+}
+
+/// LIBERTY_SKINCHECK: how far the vertices sit from the bones they lean on.
+pub fn skin_check(skeleton: &[Bone], parts: &[&Drawable]) {
+    if std::env::var("LIBERTY_SKINCHECK").is_err() {
+        return;
+    }
+    let global = rest_globals(skeleton);
+    // debug: in the bind pose each vertex should sit near the bone it leans on most. Per part and
+    // bone: how many vertices, and their mean / max distance from that bone's rest position.
+    for (pi, part) in parts.iter().enumerate() {
+        let mut acc: HashMap<usize, (usize, f32, f32)> = HashMap::new();
+        for m in &part.meshes {
+            if m.weights.len() != m.positions.len() {
+                continue;
+            }
+            for (v, (w, j)) in m.positions.iter().zip(m.weights.iter().zip(&m.joints)) {
+                let k = (0..4).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0);
+                let bone = j[k] as usize;
+                let Some(g) = global.get(bone) else { continue };
+                let d = (Vec3::from(to_bevy(*v)) - g.w_axis.truncate()).length();
+                let e = acc.entry(bone).or_insert((0, 0.0, 0.0));
+                e.0 += 1;
+                e.1 += d;
+                e.2 = e.2.max(d);
+            }
+        }
+        let mut rows: Vec<_> = acc.into_iter().collect();
+        rows.sort_by_key(|r| r.0);
+        for (bone, (n, sum, max)) in rows {
+            info!("skin part {pi} bone {bone:3} {:24} verts {n:5} mean {:.3} max {:.3}", skeleton[bone].name, sum / n as f32, max);
+        }
+    }
+}
+
+/// The meshes of one ped part, textured through `texture` (so callers can swap texture variants).
+/// `image` hands a texture to the renderer (as data, not colour, if the flag is set) or returns the
+/// handle it already has.
+pub fn rig_parts<'a>(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    images: &mut Assets<Image>,
-    bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
-    skeleton: &[Bone],
-    parts: &[&Drawable],
+    part: &Drawable,
     texture: &dyn Fn(&str) -> Option<&'a Texture>,
+    image: &mut dyn FnMut(&'a Texture, bool) -> Handle<Image>,
+) -> Vec<RigPart> {
+    let mats: Vec<Handle<StandardMaterial>> = part
+        .shaders
+        .iter()
+        .map(|s| {
+            let t = s.diffuse.as_ref().and_then(|n| texture(n));
+            // only hair is cut out; skin/cloth alpha channels hold other data (spec etc.)
+            let masked = s.diffuse.as_deref().is_some_and(|n| n.starts_with("hair"))
+                && t.is_some_and(|t| matches!(t.format, Format::Dxt3 | Format::Dxt5));
+            let mut m = assets::material(t.map(|t| image(t, false)), if masked { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque });
+            m.perceptual_roughness = 0.7;
+            // normal map (uploaded as data, cached apart from colour textures) and specular map
+            let normal = s.normal.as_ref().and_then(|n| texture(n)).map(|t| image(t, true));
+            let specular = s.specular.as_ref().and_then(|n| texture(n)).map(|t| image(t, false));
+            assets::apply_maps(&mut m, normal, specular);
+            materials.add(m)
+        })
+        .collect();
+    part.meshes
+        .iter()
+        .map(|m| {
+            let mut mesh = assets::build_mesh(m);
+            let skinned = m.weights.len() == m.positions.len();
+            if skinned {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(m.joints.clone()));
+                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, m.weights.clone());
+            }
+            let material = mats.get(m.shader).cloned().unwrap_or_else(|| materials.add(assets::material(None, AlphaMode::Opaque)));
+            RigPart { mesh: meshes.add(mesh), material, skinned }
+        })
+        .collect()
+}
+
+/// Spawn a skinned ped under a new (hidden) root entity: joints from `skeleton`, and `parts`
+/// skinned to them. Returns the root and, per skeleton bone: (joint entity, rest local transform,
+/// rest global rot).
+pub fn spawn_rig(
+    commands: &mut Commands,
+    skeleton: &[Bone],
+    inverse: &Handle<SkinnedMeshInverseBindposes>,
+    parts: &[RigPart],
     name: &str,
 ) -> (Entity, Vec<(Entity, Transform, Quat)>) {
     let root = commands.spawn((Transform::default(), Visibility::Hidden, Name::new(name.to_string()))).id();
@@ -1579,94 +1672,26 @@ pub fn build_rig<'a>(
 
     // Joints, parents before children (the skeleton is stored that way).
     let mut joints: Vec<(Entity, Transform, Quat)> = Vec::with_capacity(skeleton.len());
-    let mut global: Vec<Mat4> = Vec::with_capacity(skeleton.len());
-    for b in skeleton {
+    for (b, g) in skeleton.iter().zip(rest_globals(skeleton)) {
         let local = bone_local(b);
         // Visibility so things parented to a bone (a weapon in the hand) inherit the rig's visibility
         let e = commands.spawn((local, Visibility::default())).id();
-        let parent_g = match b.parent {
-            Some(p) => {
-                commands.entity(joints[p].0).add_child(e);
-                global[p]
-            }
-            None => {
-                commands.entity(rig).add_child(e);
-                Mat4::IDENTITY
-            }
-        };
-        let g = parent_g * local.compute_matrix();
+        commands.entity(b.parent.map_or(rig, |p| joints[p].0)).add_child(e);
         let (_, g_rot, _) = g.to_scale_rotation_translation();
-        global.push(g);
         joints.push((e, local, g_rot));
     }
-    let inverse = bindposes.add(SkinnedMeshInverseBindposes::from(global.iter().map(|m| m.inverse()).collect::<Vec<_>>()));
     let joint_entities: Vec<Entity> = joints.iter().map(|j| j.0).collect();
-    if std::env::var("LIBERTY_SKINCHECK").is_ok() {
-        // debug: in the bind pose each vertex should sit near the bone it leans on most. Per part and
-        // bone: how many vertices, and their mean / max distance from that bone's rest position.
-        for (pi, part) in parts.iter().enumerate() {
-            let mut acc: HashMap<usize, (usize, f32, f32)> = HashMap::new();
-            for m in &part.meshes {
-                if m.weights.len() != m.positions.len() {
-                    continue;
-                }
-                for (v, (w, j)) in m.positions.iter().zip(m.weights.iter().zip(&m.joints)) {
-                    let k = (0..4).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0);
-                    let bone = j[k] as usize;
-                    let Some(g) = global.get(bone) else { continue };
-                    let d = (Vec3::from(to_bevy(*v)) - g.w_axis.truncate()).length();
-                    let e = acc.entry(bone).or_insert((0, 0.0, 0.0));
-                    e.0 += 1;
-                    e.1 += d;
-                    e.2 = e.2.max(d);
-                }
-            }
-            let mut rows: Vec<_> = acc.into_iter().collect();
-            rows.sort_by_key(|r| r.0);
-            for (bone, (n, sum, max)) in rows {
-                info!("skin part {pi} bone {bone:3} {:24} verts {n:5} mean {:.3} max {:.3}", skeleton[bone].name, sum / n as f32, max);
-            }
-        }
-    }
-
-    let mut image_cache: HashMap<String, Handle<Image>> = HashMap::new();
     for part in parts {
-        let mats: Vec<Handle<StandardMaterial>> = part
-            .shaders
-            .iter()
-            .map(|s| {
-                let t = s.diffuse.as_ref().and_then(|n| texture(n).map(|t| (n, t)));
-                let tex = t.map(|(_, t)| image_cache.entry(t.name.clone()).or_insert_with(|| images.add(assets::gpu_image(t))).clone());
-                // only hair is cut out; skin/cloth alpha channels hold other data (spec etc.)
-                let masked = s.diffuse.as_deref().is_some_and(|n| n.starts_with("hair"))
-                    && t.is_some_and(|(_, t)| matches!(t.format, Format::Dxt3 | Format::Dxt5));
-                let mut m = assets::material(tex, if masked { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque });
-                m.perceptual_roughness = 0.7;
-                // normal map (uploaded as data, cached apart from colour textures) and specular map
-                let normal = s.normal.as_ref().and_then(|n| texture(n)).map(|t| image_cache.entry(format!("{}#linear", t.name)).or_insert_with(|| images.add(assets::gpu_image_linear(t))).clone());
-                let specular = s.specular.as_ref().and_then(|n| texture(n)).map(|t| image_cache.entry(t.name.clone()).or_insert_with(|| images.add(assets::gpu_image(t))).clone());
-                assets::apply_maps(&mut m, normal, specular);
-                materials.add(m)
-            })
-            .collect();
-        for m in &part.meshes {
-            let mut mesh = assets::build_mesh(m);
-            let skinned = m.weights.len() == m.positions.len();
-            if skinned {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(m.joints.clone()));
-                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, m.weights.clone());
-            }
-            let mat = mats.get(m.shader).cloned().unwrap_or_else(|| materials.add(assets::material(None, AlphaMode::Opaque)));
-            let mut e = commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat)));
-            if skinned {
-                e.insert(SkinnedMesh { inverse_bindposes: inverse.clone(), joints: joint_entities.clone() });
-            }
-            let id = e.id();
-            commands.entity(rig).add_child(id);
+        let mut e = commands.spawn((Mesh3d(part.mesh.clone()), MeshMaterial3d(part.material.clone())));
+        if part.skinned {
+            e.insert(SkinnedMesh { inverse_bindposes: inverse.clone(), joints: joint_entities.clone() });
         }
+        let id = e.id();
+        commands.entity(rig).add_child(id);
     }
     (root, joints)
 }
+
 /// The skeleton's parent: the rig sits HIP_HEIGHT above the ped's root (feet on the ground).
 /// An aim clip measured once: the frame where the gun is up and held (IV's gun@<group>/fire clips
 /// raise the gun, hold it, then lower it), where the barrel points there (pitch up, yaw off his

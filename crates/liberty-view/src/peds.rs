@@ -9,21 +9,23 @@
 //! loses the weapon's damage from 100 health: alive, he gets up (the game's get-up clips) and
 //! runs; at 0 he stays down. Peds near a gunshot run from it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use bevy::prelude::*;
 use bevy::render::mesh::skinning::SkinnedMeshInverseBindposes;
+use bevy::tasks::futures_lite::future;
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use rage::drawable::{self, Bone, Drawable};
 use rage::peds::PedVariation;
 use rage::wtd::{self, Texture};
 use rage::{Img, Key, Resource as Rsc};
 
-use crate::assets::to_bevy;
+use crate::assets::{self, to_bevy};
 use crate::collision;
-use crate::ped::{HIP_HEIGHT, Helper, Player, build_rig, helper_bones, place_helpers, rig_of};
+use crate::ped::{HIP_HEIGHT, Helper, Player, RigPart, helper_bones, place_helpers, rig_bindposes, rig_of, rig_parts, skin_check, spawn_rig};
 use crate::weapon::Armed;
 use crate::pedanim::{self, Locomotion};
 use crate::ragdoll::{CarBox, Mode, RagdollDef, RagdollSim, Tuning};
@@ -43,28 +45,66 @@ struct PedModel {
     /// Component drawables by name hash.
     parts: HashMap<u32, Drawable>,
     textures: HashMap<String, Texture>,
-    anims: Arc<Vec<rage::anim::Animation>>,
+    /// Its movement group's clips plus the shared get-ups, on this skeleton.
+    loco: Option<Arc<Locomotion>>,
     /// The ragdoll body from the ped's .wft (21 parts, masses, joint limits).
     rag_def: Option<Arc<RagdollDef>>,
     /// The arm skin helper bones (forearm twist, upper-arm roll) and their rules, as for Niko.
     helpers: Arc<Vec<Helper>>,
 }
 
-#[derive(Resource)]
-pub struct PedPool {
+/// A ped model and what the renderer already has of it, for the next ped of that model to reuse.
+struct LoadedPed {
+    model: Arc<PedModel>,
+    inverse: Handle<SkinnedMeshInverseBindposes>,
+    /// By texture name and whether it was handed over as data.
+    images: HashMap<(String, bool), Handle<Image>>,
+    /// By part, and the textures it wears (one part can wear another slot's, with that slot's letter).
+    parts: HashMap<(u32, Vec<String>), Vec<RigPart>>,
+    /// When it was last picked (`PedPool::uses`).
+    used: u64,
+}
+
+/// A ped dressed and handed to the renderer, waiting for a spot to spawn at.
+struct NextPed {
+    name: String,
+    model: Arc<PedModel>,
+    inverse: Handle<SkinnedMeshInverseBindposes>,
+    parts: Vec<RigPart>,
+    /// How many body parts he's made of (each can be several meshes).
+    slots: usize,
+}
+
+/// A movement group's clips by the group that has them (a fallback's, if it has none itself).
+type GroupAnims = Arc<Mutex<HashMap<String, Arc<Vec<rage::anim::Animation>>>>>;
+
+/// What loading a ped model reads from: shared with the background thread that does it.
+struct PedFiles {
     peds_img: Img,
     anim_img: Img,
-    /// Spawnable models (lowercase) with their variations and movement group.
-    models: Vec<(String, PedVariation, String)>,
-    loaded: HashMap<String, Arc<PedModel>>,
-    group_anims: HashMap<String, Arc<Vec<rage::anim::Animation>>>,
+    group_anims: GroupAnims,
     fallback: HashMap<String, String>,
-    rng: u64,
-    cooldown: f32,
     /// Euphoria's joint frames and limits (Fred.art), shared by every ped's ragdoll.
     nm_rig: rage::nmart::Biped,
     /// Getting up after a fall (get_up.wad face down, get_up_back.wad on the back), for every ped.
     getups: Vec<rage::anim::Animation>,
+}
+
+/// Ped models kept loaded; past this the one unused for longest is dropped.
+const KEEP_MODELS: usize = 32;
+
+#[derive(Resource)]
+pub struct PedPool {
+    files: Arc<PedFiles>,
+    /// Spawnable models (lowercase) with their variations and movement group.
+    models: Vec<(String, PedVariation, String)>,
+    loaded: HashMap<String, LoadedPed>,
+    uses: u64,
+    /// The model of the next ped, on its way in the background.
+    loading: Option<(String, Task<Result<PedModel>>)>,
+    next: Option<NextPed>,
+    rng: u64,
+    cooldown: f32,
 }
 
 impl PedPool {
@@ -97,17 +137,16 @@ impl PedPool {
                 }
             }
         }
+        let nm_rig = std::fs::read(root.join("pc/data/naturalmotion/Fred.art")).ok().and_then(|d| rage::nmart::read_biped_rig(&d).ok()).unwrap_or_default();
         Ok(PedPool {
-            peds_img,
-            anim_img,
+            files: Arc::new(PedFiles { peds_img, anim_img, group_anims: GroupAnims::default(), fallback, nm_rig, getups }),
             models,
             loaded: HashMap::new(),
-            group_anims: HashMap::new(),
-            fallback,
+            uses: 0,
+            loading: None,
+            next: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             cooldown: 0.0,
-            nm_rig: std::fs::read(root.join("pc/data/naturalmotion/Fred.art")).ok().and_then(|d| rage::nmart::read_biped_rig(&d).ok()).unwrap_or_default(),
-            getups,
         })
     }
 
@@ -123,18 +162,133 @@ impl PedPool {
         ((self.rand() * n as f32) as usize).min(n.saturating_sub(1))
     }
 
+    /// Get the next ped ready without holding up the frame: his model is read on a background
+    /// thread, then he's dressed and handed to the renderer. Call it every frame; true once he can
+    /// be spawned (from the frame after he's dressed, so the two costs don't land together).
+    fn prepare(
+        &mut self,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> bool {
+        if self.next.is_some() {
+            return true;
+        }
+        if let Some((name, task)) = &mut self.loading {
+            let Some(done) = future::block_on(future::poll_once(task)) else { return false };
+            let name = std::mem::take(name);
+            self.loading = None;
+            let model = match done {
+                Ok(m) => Arc::new(m),
+                Err(err) => {
+                    warn!("ped {name}: {err:#}");
+                    self.models.retain(|m| m.0 != name);
+                    return false;
+                }
+            };
+            // full: the model unused for longest goes (peds wearing it keep their own handles)
+            if self.loaded.len() >= KEEP_MODELS {
+                if let Some(oldest) = self.loaded.iter().min_by_key(|(_, l)| l.used).map(|(n, _)| n.clone()) {
+                    self.loaded.remove(&oldest);
+                }
+            }
+            let inverse = bindposes.add(rig_bindposes(&model.skeleton));
+            self.loaded.insert(name.clone(), LoadedPed { model, inverse, images: HashMap::new(), parts: HashMap::new(), used: 0 });
+            self.dress(&name, meshes, materials, images);
+            return false;
+        }
+        if self.models.is_empty() {
+            return false;
+        }
+        // LIBERTY_PED_MODEL=<name>: every ped is this model (tests)
+        let only = std::env::var("LIBERTY_PED_MODEL").ok().and_then(|m| self.models.iter().position(|p| p.0.eq_ignore_ascii_case(&m)));
+        let idx = only.unwrap_or_else(|| self.pick(self.models.len()));
+        let (name, _, group) = self.models[idx].clone();
+        if self.loaded.contains_key(&name) {
+            self.dress(&name, meshes, materials, images);
+        } else {
+            let (files, model) = (self.files.clone(), name.clone());
+            self.loading = Some((name, AsyncComputeTaskPool::get().spawn(async move { files.model(&model, &group) })));
+        }
+        false
+    }
+
+    /// Pick an outfit for a loaded model: one geometry per slot, and a texture colour letter per
+    /// slot. Parts it has worn before are reused, the rest handed to the renderer.
+    fn dress(&mut self, name: &str, meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>, images: &mut Assets<Image>) {
+        let Some(variation) = self.models.iter().find(|m| m.0 == name).map(|m| m.1.clone()) else { return };
+        let Some(model) = self.loaded.get(name).map(|l| l.model.clone()) else { return };
+        let mut by_slot: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for s in variation.slots.iter().filter(|s| !s.is_prop()) {
+            by_slot.entry(s.slot.as_str()).or_default().push(s.geometry);
+        }
+        let mut letters: HashMap<&str, char> = HashMap::new();
+        let mut outfit: Vec<(u32, &Drawable)> = Vec::new();
+        for (slot, geoms) in &by_slot {
+            let geom = geoms[self.pick(geoms.len())];
+            let found = rage::peds::drawable_names(slot, geom).iter().map(|n| rage::placement::hash(n)).find_map(|h| model.parts.get(&h).map(|d| (h, d)));
+            if let Some((hash, d)) = found {
+                // colour variants present for this slot+geometry: {slot}_diff_{nnn}_{letter}_…
+                let prefix = format!("{slot}_diff_{geom:03}_");
+                let mut avail: Vec<char> =
+                    model.textures.keys().filter_map(|k| k.strip_prefix(&prefix)).filter_map(|r| r.chars().next()).collect();
+                avail.sort();
+                avail.dedup();
+                if !avail.is_empty() {
+                    letters.insert(slot, avail[self.pick(avail.len())]);
+                }
+                outfit.push((hash, d));
+            }
+        }
+        if outfit.is_empty() {
+            return;
+        }
+        self.uses += 1;
+        let Some(loaded) = self.loaded.get_mut(name) else { return };
+        loaded.used = self.uses;
+        let textures = &model.textures;
+        let texture = |n: &str| -> Option<&Texture> {
+            // swap the variant letter: uppr_diff_000_a_uni → uppr_diff_000_c_uni
+            let mut it = n.splitn(5, '_');
+            if let (Some(slot), Some("diff"), Some(num), Some(_), Some(rest)) = (it.next(), it.next(), it.next(), it.next(), it.next()) {
+                if let Some(l) = letters.get(slot) {
+                    if let Some(t) = textures.get(&format!("{slot}_diff_{num}_{l}_{rest}")) {
+                        return Some(t);
+                    }
+                }
+            }
+            textures.get(n)
+        };
+        let handles = &mut loaded.images;
+        let mut image = |t: &Texture, linear: bool| {
+            handles.entry((t.name.clone(), linear)).or_insert_with(|| images.add(if linear { assets::gpu_image_linear(t) } else { assets::gpu_image(t) })).clone()
+        };
+        let mut parts: Vec<RigPart> = Vec::new();
+        for (hash, drawable) in &outfit {
+            let wears = drawable.shaders.iter().flat_map(|s| [&s.diffuse, &s.normal, &s.specular]).map(|n| n.as_ref().and_then(|n| texture(n)).map_or(String::new(), |t| t.name.clone())).collect();
+            let made = loaded.parts.entry((*hash, wears)).or_insert_with(|| rig_parts(meshes, materials, drawable, &texture, &mut image));
+            parts.extend(made.iter().cloned());
+        }
+        skin_check(&model.skeleton, &outfit.iter().map(|o| o.1).collect::<Vec<_>>());
+        self.next = Some(NextPed { name: name.to_string(), inverse: loaded.inverse.clone(), slots: outfit.len(), model, parts });
+    }
+}
+
+impl PedFiles {
     /// The movement group's clips, following moveblend.dat fallbacks until one has idle+walk.
-    fn anims_for(&mut self, group: &str) -> Result<Arc<Vec<rage::anim::Animation>>> {
+    fn anims_for(&self, group: &str) -> Result<Arc<Vec<rage::anim::Animation>>> {
+        let mut cache = self.group_anims.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = group.to_string();
         for _ in 0..6 {
-            if let Some(a) = self.group_anims.get(&g) {
+            if let Some(a) = cache.get(&g) {
                 return Ok(a.clone());
             }
             if let Some(e) = self.anim_img.find(&format!("{g}.wad")) {
                 let anims = rage::anim::read_dictionary(&Rsc::load(&self.anim_img.read(e)?)?)?;
                 if ["idle", "walk"].iter().all(|n| anims.iter().any(|a| a.name == *n)) {
                     let a = Arc::new(anims);
-                    self.group_anims.insert(g, a.clone());
+                    cache.insert(g, a.clone());
                     return Ok(a);
                 }
             }
@@ -146,15 +300,12 @@ impl PedPool {
         // last resort: the generic male set
         let e = self.anim_img.find("move_m@casual.wad").context("move_m@casual.wad")?;
         let a = Arc::new(rage::anim::read_dictionary(&Rsc::load(&self.anim_img.read(e)?)?)?);
-        self.group_anims.insert(group.to_string(), a.clone());
+        cache.insert(group.to_string(), a.clone());
         Ok(a)
     }
 
-    fn model(&mut self, idx: usize) -> Result<Arc<PedModel>> {
-        let (name, _, group) = self.models[idx].clone();
-        if let Some(m) = self.loaded.get(&name) {
-            return Ok(m.clone());
-        }
+    /// Read and decode a ped model: the slow part, off the main thread.
+    fn model(&self, name: &str, group: &str) -> Result<PedModel> {
         let read = |ext: &str| -> Result<Rsc> {
             let e = self.peds_img.find(&format!("{name}.{ext}")).with_context(|| format!("{name}.{ext}"))?;
             Rsc::load(&self.peds_img.read(e)?)
@@ -163,12 +314,14 @@ impl PedPool {
         let skeleton = drawable::read_skeleton(&wft, wft.u32(Rsc::ROOT, 0xB4)?)?;
         let parts: HashMap<u32, Drawable> = drawable::read_dictionary(&read("wdd")?)?.into_iter().collect();
         let textures = wtd::read(&read("wtd")?)?.into_iter().map(|t| (t.name.to_ascii_lowercase(), t)).collect();
-        let anims = self.anims_for(&group)?;
+        // his own movement set plus the shared get-ups
+        let mut anims = (*self.anims_for(group)?).clone();
+        anims.extend(self.getups.iter().cloned());
+        let ids: HashMap<u16, usize> = skeleton.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let loco = Locomotion::from_anims(&anims, &ids, skeleton.len()).map(Arc::new);
         let rag_def = rage::ragdoll::read_ragdoll(&wft).ok().map(|body| Arc::new(RagdollDef::new(&skeleton, &body, &self.nm_rig)));
         let helpers = Arc::new(helper_bones(&skeleton));
-        let m = Arc::new(PedModel { skeleton, parts, textures, anims, rag_def, helpers });
-        self.loaded.insert(name, m.clone());
-        Ok(m)
+        Ok(PedModel { skeleton, parts, textures, loco, rag_def, helpers })
     }
 }
 
@@ -181,7 +334,7 @@ pub struct Npc {
     /// Seconds left of the current wander decision (walking or standing).
     timer: f32,
     walking: bool,
-    loco: Option<Locomotion>,
+    loco: Option<Arc<Locomotion>>,
     joints: Vec<(Entity, Transform, Quat)>,
     /// The pose he was last drawn in (what a ragdoll starts from).
     last_pose: Vec<(Quat, Vec3)>,
@@ -329,12 +482,14 @@ pub fn spawn_peds(
             count += 1;
         }
     }
+    // the next ped's model loads in the background before there's room for him
+    let ready = !city.collision.is_empty() && pool.prepare(&mut meshes, &mut materials, &mut images, &mut bindposes);
     pool.cooldown -= time.delta_secs();
     let want = if target_dist.is_some() && crate::testpad::enabled() { 1 } else { WANT_PEDS };
-    if count >= want || pool.cooldown > 0.0 || city.collision.is_empty() {
+    if count >= want || pool.cooldown > 0.0 || !ready {
         return;
     }
-    pool.cooldown = 0.15; // one at a time: loading a new model hits the disk
+    pool.cooldown = 0.15; // one at a time
 
     // somewhere walkable around the camera, not inside a building
     let ang = pool.rand() * std::f32::consts::TAU;
@@ -380,80 +535,12 @@ pub fn spawn_peds(
         return;
     }
 
-    let n_models = pool.models.len();
-    // LIBERTY_PED_MODEL=<name>: every ped is this model (tests)
-    let only = std::env::var("LIBERTY_PED_MODEL").ok().and_then(|m| pool.models.iter().position(|p| p.0.eq_ignore_ascii_case(&m)));
-    let idx = only.unwrap_or_else(|| pool.pick(n_models));
-    let model = match pool.model(idx) {
-        Ok(m) => m,
-        Err(err) => {
-            warn!("ped {}: {err:#}", pool.models[idx].0);
-            pool.models.remove(idx);
-            return;
-        }
-    };
-    let (name, variation, _) = pool.models[idx].clone();
-
-    // outfit: one geometry per slot, and a texture colour letter per slot
-    let mut by_slot: HashMap<&str, Vec<u32>> = HashMap::new();
-    for s in variation.slots.iter().filter(|s| !s.is_prop()) {
-        by_slot.entry(s.slot.as_str()).or_default().push(s.geometry);
-    }
-    let mut parts: Vec<&Drawable> = Vec::new();
-    let mut letters: HashMap<String, char> = HashMap::new();
-    for (slot, geoms) in &by_slot {
-        let geom = geoms[pool.pick(geoms.len())];
-        let found = rage::peds::drawable_names(slot, geom)
-            .iter()
-            .find_map(|n| model.parts.get(&rage::placement::hash(n)));
-        if let Some(d) = found {
-            parts.push(d);
-            // colour variants present for this slot+geometry: {slot}_diff_{nnn}_{letter}_…
-            let prefix = format!("{slot}_diff_{geom:03}_");
-            let mut avail: Vec<char> =
-                model.textures.keys().filter_map(|k| k.strip_prefix(&prefix)).filter_map(|r| r.chars().next()).collect();
-            avail.sort();
-            avail.dedup();
-            if !avail.is_empty() {
-                letters.insert(slot.to_string(), avail[pool.pick(avail.len())]);
-            }
-        }
-    }
-    if parts.is_empty() {
-        return;
-    }
-    let textures = &model.textures;
-    let texture = |n: &str| -> Option<&Texture> {
-        // swap the variant letter: uppr_diff_000_a_uni → uppr_diff_000_c_uni
-        let mut it = n.splitn(5, '_');
-        if let (Some(slot), Some("diff"), Some(num), Some(_), Some(rest)) = (it.next(), it.next(), it.next(), it.next(), it.next()) {
-            if let Some(l) = letters.get(slot) {
-                if let Some(t) = textures.get(&format!("{slot}_diff_{num}_{l}_{rest}")) {
-                    return Some(t);
-                }
-            }
-        }
-        textures.get(n)
-    };
-    let (root, joints) = build_rig(
-        &mut commands,
-        &mut meshes,
-        &mut materials,
-        &mut images,
-        &mut bindposes,
-        &model.skeleton,
-        &parts,
-        &texture,
-        &name,
-    );
-    let ids: HashMap<u16, usize> = model.skeleton.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-    // his own movement set plus the shared get-ups
-    let mut anims = (*model.anims).clone();
-    anims.extend(pool.getups.iter().cloned());
-    let loco = Locomotion::from_anims(&anims, &ids, model.skeleton.len());
+    let Some(NextPed { name, model, inverse, parts, slots }) = pool.next.take() else { return };
+    let (root, joints) = spawn_rig(&mut commands, &model.skeleton, &inverse, &parts, &name);
+    let loco = model.loco.clone();
     let yaw = pool.rand() * std::f32::consts::TAU;
     let phase = pool.rand();
-    info!("ped {name} spawned {:.0} m away ({} parts, {} walk)", feet.distance(here), parts.len(), if loco.is_some() { "own" } else { "NO" });
+    info!("ped {name} spawned {:.0} m away ({} parts, {} walk)", feet.distance(here), slots, if loco.is_some() { "own" } else { "NO" });
     commands.entity(root).insert((
         Transform::from_translation(feet).with_rotation(Quat::from_rotation_y(yaw)),
         Visibility::Inherited,
