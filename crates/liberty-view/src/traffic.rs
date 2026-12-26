@@ -100,6 +100,8 @@ pub struct Roads {
     pub cross_links: Vec<Vec<(u32, u8)>>,
     /// Road models traffic picks from (plain cars, no emergency/odd vehicles).
     models: Vec<String>,
+    /// The model the next car will be, picked ahead so it can load in the background.
+    next_model: Option<String>,
     count: usize,
     /// The dev panel's Traffic switch. Off: no new cars and the ones on the road go. Starts off
     /// with `LIBERTY_TRAFFIC=0`.
@@ -217,7 +219,7 @@ impl Roads {
         let one_way = lanes.iter().flatten().filter(|l| l.0 > 0 && l.1 == 0).count();
         info!("roads: {one_way} one-way links, {} with more than one lane a side", lanes.iter().flatten().filter(|l| l.0 > 1).count());
         info!("roads: {} links end at a traffic light", lights.iter().flatten().filter(|p| **p != 0).count());
-        Ok(Roads { pos, adj, link_flags, lanes, lights, cross_pos, cross_links, models, count, on, timer: 0.0, rng: 0x9E37_79B9_7F4A_7C15 })
+        Ok(Roads { pos, adj, link_flags, lanes, lights, cross_pos, cross_links, models, next_model: None, count, on, timer: 0.0, rng: 0x9E37_79B9_7F4A_7C15 })
     }
 
     fn rand(&mut self) -> f32 {
@@ -469,7 +471,7 @@ pub fn spawn_traffic(
     mut commands: Commands,
     time: Res<Time>,
     mut roads: ResMut<Roads>,
-    garage: Res<Garage>,
+    mut garage: ResMut<Garage>,
     city: Res<City>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -539,7 +541,7 @@ pub fn spawn_traffic(
         if let Some(g) = collision::ground_height(city.collision.values(), p.x, p.z, at.y + 3.0) {
             let to = (niko - p).with_y(0.0).normalize_or(-fwd);
             let yaw = (-to.x).atan2(-to.z); // facing Niko
-            match vehicle::spawn_car_named(&mut commands, &garage, &mut meshes, &mut materials, &mut images, &mut bindposes, Vec3::new(p.x, g, p.z), yaw, "admiral") {
+            match vehicle::spawn_car_named(&mut commands, &mut garage, &mut meshes, &mut materials, &mut images, &mut bindposes, Vec3::new(p.x, g, p.z), yaw, "admiral") {
                 Ok(e) => {
                     info!("ram test: car launched at {p:?} (niko {niko:?}, dir {fwd:?})");
                     if let Ok(mut f) = RAM_FACE.lock() {
@@ -559,11 +561,29 @@ pub fn spawn_traffic(
     if std::env::var("LIBERTY_RAM_TEST").is_ok() {
         return; // the test wants the road to itself
     }
+    // the next car's model loads in the background before it's needed
+    let mut ready = false;
+    if roads.on && !roads.models.is_empty() && !city.collision.is_empty() {
+        let model = roads.next_model.clone().unwrap_or_else(|| {
+            let r = roads.rand();
+            roads.models[(r * roads.models.len() as f32) as usize % roads.models.len()].clone()
+        });
+        match garage.prepare(&model, &mut meshes, &mut materials, &mut images, &mut bindposes) {
+            Ok(done) => {
+                ready = done;
+                roads.next_model = Some(model);
+            }
+            Err(err) => {
+                warn!("traffic: {model}: {err:#}");
+                roads.next_model = None;
+            }
+        }
+    }
     roads.timer -= time.delta_secs();
     if !roads.on || roads.timer > 0.0 || traffic.iter().count() >= roads.count || roads.models.is_empty() || city.collision.is_empty() {
         return;
     }
-    roads.timer = 0.25; // one car per quarter second: each spawn decodes a model
+    roads.timer = 0.25; // one car per quarter second
     // LIBERTY_CRASH_TEST: first car stands still across the road 22 m ahead of the camera (a T-bone target)
     if std::env::var("LIBERTY_CRASH_TEST").is_ok() && traffic.is_empty() && loose.is_empty() {
         if driving.is_none() {
@@ -573,12 +593,17 @@ pub fn spawn_traffic(
         let p = at + fwd * 22.0;
         if let Some(g) = collision::ground_height(city.collision.values(), p.x, p.z, at.y + 2.0) {
             let yaw = fwd.x.atan2(fwd.z) + std::f32::consts::FRAC_PI_2;
-            if let Ok(e) = vehicle::spawn_car_named(&mut commands, &garage, &mut meshes, &mut materials, &mut images, &mut bindposes, Vec3::new(p.x, g, p.z), yaw, "admiral") {
+            if let Ok(e) = vehicle::spawn_car_named(&mut commands, &mut garage, &mut meshes, &mut materials, &mut images, &mut bindposes, Vec3::new(p.x, g, p.z), yaw, "admiral") {
                 commands.entity(e).insert(vehicle::Loose);
             }
         }
         return;
-    }    let Some((from, to)) = roads.pick_link(at) else { return };
+    }
+    if !ready {
+        roads.timer = 0.0; // as soon as its model is
+        return;
+    }
+    let Some((from, to)) = roads.pick_link(at) else { return };
     let lane = (roads.rand() * roads.link_lanes(from, to).0 as f32) as u8;
     let (p, dir) = lane_point(&roads, from, to, 0.0, lane);
     // not on top of another car
@@ -586,10 +611,9 @@ pub fn spawn_traffic(
         return;
     }
     let Some(g) = collision::ground_height(city.collision.values(), p.x, p.z, p.y + 3.0) else { return };
-    let r = roads.rand();
-    let model = roads.models[(r * roads.models.len() as f32) as usize % roads.models.len()].clone();
+    let Some(model) = roads.next_model.take() else { return };
     let yaw = (-dir.x).atan2(-dir.z);
-    match vehicle::spawn_car_named(&mut commands, &garage, &mut meshes, &mut materials, &mut images, &mut bindposes, Vec3::new(p.x, g, p.z), yaw, &model) {
+    match vehicle::spawn_car_named(&mut commands, &mut garage, &mut meshes, &mut materials, &mut images, &mut bindposes, Vec3::new(p.x, g, p.z), yaw, &model) {
         Ok(e) => {
             // IV's own free-flowing traffic (re/giveway2.py, 4,606 passes): middle half 8.2 to
             // 13.2 m/s, median 10

@@ -3,11 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bevy::prelude::*;
 use bevy::render::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::render::mesh::VertexAttributeValues;
+use bevy::tasks::futures_lite::future;
+use bevy::tasks::{AsyncComputeTaskPool, Task};
 use rage::drawable::{self, Bone};
 use rage::wtd::{self, Format, Texture};
 use rage::{Img, Key, Resource as Rsc};
@@ -25,8 +28,15 @@ const MAX_STEPS: u32 = 6;
 
 #[derive(Resource)]
 pub struct Garage {
-    img: Img,
-    shared: HashMap<String, Texture>,
+    img: Arc<Img>,
+    shared: Arc<HashMap<String, Texture>>,
+    /// Models ready to spawn, with when each was last used (`uses`).
+    ready: HashMap<String, (Arc<CarModel>, u64)>,
+    uses: u64,
+    /// The model being prepared in the background.
+    loading: Option<(String, Loading)>,
+    /// Textures from the shared packs already handed to the renderer, for every model to reuse.
+    shared_images: HashMap<ImageRef, Handle<Image>>,
     pub models: Vec<String>,
     pub current: usize,
     handling: HashMap<String, rage::vehicles::Handling>,
@@ -91,12 +101,343 @@ impl Garage {
         let current = models.iter().position(|m| *m == want).unwrap_or(0);
         info!("garage: {} road cars, {} with handling, {} with paint", models.len(), handling.len(), paint.len());
         let visual = rage::visual::Visual::load(root)?;
-        Ok(Garage { img, shared, models, current, handling, paint, visual })
+        Ok(Garage {
+            img: Arc::new(img),
+            shared: Arc::new(shared),
+            ready: HashMap::new(),
+            uses: 0,
+            loading: None,
+            shared_images: HashMap::new(),
+            models,
+            current,
+            handling,
+            paint,
+            visual,
+        })
     }
 
     pub fn current_name(&self) -> &str {
         &self.models[self.current]
     }
+
+    /// Get a model ready without holding up the frame: decoded on a background thread, then handed
+    /// to the renderer a few megabytes per call. Call it every frame; true once it can be spawned
+    /// (from the frame after its last piece went up, so the two costs don't land together).
+    pub fn prepare(
+        &mut self,
+        name: &str,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> Result<bool> {
+        if self.ready.contains_key(name) {
+            return Ok(true);
+        }
+        let mut stage = match self.loading.take() {
+            Some((n, stage)) if n == name => stage,
+            // another model was on its way: this one is wanted now
+            _ => self.start_loading(name),
+        };
+        if let Loading::Decoding(task) = &mut stage {
+            match future::block_on(future::poll_once(task)) {
+                Some(done) => stage = Loading::Uploading(Box::new(done?), HashMap::new()),
+                None => {
+                    self.loading = Some((name.to_string(), stage));
+                    return Ok(false);
+                }
+            }
+        }
+        if let Loading::Uploading(car, handles) = &mut stage {
+            if self.upload_images(car, handles, images, UPLOAD_STEP) {
+                let Loading::Uploading(car, handles) = stage else { unreachable!() };
+                self.finish(name, *car, handles, meshes, materials, bindposes);
+                return Ok(false);
+            }
+        }
+        self.loading = Some((name.to_string(), stage));
+        Ok(false)
+    }
+
+    /// The model, loaded on the spot if it isn't ready (the player's car, the scripted tests).
+    fn model(
+        &mut self,
+        name: &str,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) -> Result<Arc<CarModel>> {
+        if !self.ready.contains_key(name) {
+            let (mut car, mut handles) = match self.loading.take() {
+                Some((n, Loading::Uploading(car, handles))) if n == name => (*car, handles),
+                Some((n, Loading::Decoding(task))) if n == name => (future::block_on(task)?, HashMap::new()),
+                other => {
+                    self.loading = other;
+                    (decode_car(&self.img, &self.shared, name)?, HashMap::new())
+                }
+            };
+            self.upload_images(&mut car, &mut handles, images, usize::MAX);
+            self.finish(name, car, handles, meshes, materials, bindposes);
+        }
+        self.uses += 1;
+        let entry = self.ready.get_mut(name).with_context(|| format!("{name} not ready"))?;
+        entry.1 = self.uses;
+        Ok(entry.0.clone())
+    }
+
+    fn start_loading(&self, name: &str) -> Loading {
+        let (img, shared, name) = (self.img.clone(), self.shared.clone(), name.to_string());
+        Loading::Decoding(AsyncComputeTaskPool::get().spawn(async move { decode_car(&img, &shared, &name) }))
+    }
+
+    /// Hand over up to `budget` bytes of the model's textures (at least one); true when none are left.
+    fn upload_images(&mut self, car: &mut DecodedCar, handles: &mut HashMap<ImageRef, Handle<Image>>, images: &mut Assets<Image>, budget: usize) -> bool {
+        let mut sent = 0;
+        while sent < budget {
+            let Some((key, image)) = car.images.pop() else { break };
+            let handle = match self.shared_images.get(&key) {
+                Some(h) => h.clone(),
+                None => {
+                    sent += image.data.as_ref().map_or(0, Vec::len);
+                    let h = images.add(image);
+                    if key.shared {
+                        self.shared_images.insert(key.clone(), h.clone());
+                    }
+                    h
+                }
+            };
+            handles.insert(key, handle);
+        }
+        car.images.is_empty()
+    }
+
+    /// Turn a decoded car whose textures are up into a model ready to spawn.
+    fn finish(
+        &mut self,
+        name: &str,
+        car: DecodedCar,
+        handles: HashMap<ImageRef, Handle<Image>>,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) {
+        let paint = self.paint.get(name).copied().unwrap_or(Color::linear_rgb(0.08, 0.18, 0.42));
+        let mats = car
+            .shaders
+            .iter()
+            .map(|s| {
+                let get = |r: &Option<ImageRef>| r.as_ref().and_then(|r| handles.get(r)).cloned();
+                let mut m = assets::material(get(&s.diffuse), if s.masked { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque });
+                assets::apply_maps(&mut m, get(&s.normal), get(&s.specular));
+                if s.name.contains("paint") {
+                    m.base_color = paint;
+                    m.perceptual_roughness = 0.25;
+                    m.metallic = 0.35;
+                    m.reflectance = 0.6;
+                } else if s.name.contains("glass") {
+                    m.alpha_mode = AlphaMode::Blend;
+                    m.base_color = Color::srgba(0.6, 0.65, 0.7, 0.55);
+                    m.perceptual_roughness = 0.05;
+                }
+                if s.name.contains("lightsemissive") {
+                    // lamp glass: lit by its own texture, strength set by `car_lights`
+                    m.emissive_texture = m.base_color_texture.clone();
+                    m.emissive = LinearRgba::BLACK;
+                    return CarMaterial::Lamp(Box::new(m));
+                }
+                CarMaterial::Shared(materials.add(m))
+            })
+            .collect();
+        let model = CarModel {
+            inverse: bindposes.add(SkinnedMeshInverseBindposes::from(car.rest.iter().map(|r| r.1.inverse()).collect::<Vec<_>>())),
+            body: car.body.into_iter().map(|p| (meshes.add(p.mesh), p.shader, p.skinned)).collect(),
+            wheel: car.wheel.into_iter().map(|p| (meshes.add(p.mesh), p.shader)).collect(),
+            mats,
+            fallback: materials.add(assets::material(None, AlphaMode::Opaque)),
+            bones: car.bones,
+            rest: car.rest,
+            wheels: car.wheels,
+            wheel_radius: car.wheel_radius,
+            bounds: car.bounds,
+        };
+        // full: the model unused for longest goes (cars of it on the road keep their own handles)
+        if self.ready.len() >= KEEP_MODELS {
+            if let Some(oldest) = self.ready.iter().min_by_key(|(_, m)| m.1).map(|(n, _)| n.clone()) {
+                self.ready.remove(&oldest);
+            }
+        }
+        self.uses += 1;
+        self.ready.insert(name.to_string(), (Arc::new(model), self.uses));
+    }
+}
+
+/// Car models kept ready; past this the one unused for longest is dropped.
+const KEEP_MODELS: usize = 24;
+/// Texture bytes handed to the renderer per frame while a model loads in the background.
+const UPLOAD_STEP: usize = 2 << 20;
+
+/// One texture of a car: from its own .wtd or the shared packs, as colour or as data.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ImageRef {
+    shared: bool,
+    name: String,
+    linear: bool,
+}
+
+/// A car model as decoded off the main thread, before the renderer has any of it.
+struct DecodedCar {
+    images: Vec<(ImageRef, Image)>,
+    shaders: Vec<CarShader>,
+    body: Vec<CarPart>,
+    wheel: Vec<CarPart>,
+    bones: Vec<Bone>,
+    rest: Vec<(Transform, Mat4)>,
+    wheels: Vec<Wheel>,
+    wheel_radius: f32,
+    bounds: (Vec3, Vec3),
+}
+
+struct CarShader {
+    name: String,
+    diffuse: Option<ImageRef>,
+    normal: Option<ImageRef>,
+    specular: Option<ImageRef>,
+    /// The colour texture has an alpha channel to cut out with.
+    masked: bool,
+}
+
+struct CarPart {
+    mesh: Mesh,
+    shader: usize,
+    skinned: bool,
+}
+
+enum Loading {
+    Decoding(Task<Result<DecodedCar>>),
+    Uploading(Box<DecodedCar>, HashMap<ImageRef, Handle<Image>>),
+}
+
+enum CarMaterial {
+    Shared(Handle<StandardMaterial>),
+    /// Lamp glass: every car gets its own copy, since `car_lights` sets its glow car by car.
+    Lamp(Box<StandardMaterial>),
+}
+
+/// Everything the cars of one model share.
+struct CarModel {
+    /// Mesh, shader index, whether it's skinned to the joints.
+    body: Vec<(Handle<Mesh>, usize, bool)>,
+    wheel: Vec<(Handle<Mesh>, usize)>,
+    mats: Vec<CarMaterial>,
+    fallback: Handle<StandardMaterial>,
+    inverse: Handle<SkinnedMeshInverseBindposes>,
+    bones: Vec<Bone>,
+    /// Per bone: rest local transform, rest car-local matrix.
+    rest: Vec<(Transform, Mat4)>,
+    /// The wheels as they start.
+    wheels: Vec<Wheel>,
+    wheel_radius: f32,
+    bounds: (Vec3, Vec3),
+}
+
+/// Read and decode a car: the slow part, safe off the main thread.
+fn decode_car(img: &Img, shared: &HashMap<String, Texture>, name: &str) -> Result<DecodedCar> {
+    let entry = img.find(&format!("{name}.wft")).with_context(|| format!("{name}.wft"))?;
+    let v = drawable::read_vehicle(&Rsc::load(&img.read(entry)?)?)?;
+    let own: HashMap<String, Texture> = match img.find(&format!("{name}.wtd")) {
+        Some(e) => wtd::read(&Rsc::load(&img.read(e)?)?)?.into_iter().map(|t| (t.name.to_ascii_lowercase(), t)).collect(),
+        None => HashMap::new(),
+    };
+    let find = |n: &Option<String>| -> Option<(ImageRef, &Texture)> {
+        let n = n.as_ref()?;
+        let (shared, t) = own.get(n).map(|t| (false, t)).or_else(|| shared.get(n).map(|t| (true, t)))?;
+        Some((ImageRef { shared, name: n.clone(), linear: false }, t))
+    };
+    let mut images: HashMap<ImageRef, Image> = HashMap::new();
+    let mut image = |found: Option<(ImageRef, &Texture)>, linear: bool| {
+        let (key, t) = found?;
+        let key = ImageRef { linear, ..key };
+        images.entry(key.clone()).or_insert_with(|| if linear { assets::gpu_image_linear(t) } else { assets::gpu_image(t) });
+        Some(key)
+    };
+    let shaders = v
+        .body
+        .shaders
+        .iter()
+        .map(|s| {
+            let diffuse = find(&s.diffuse);
+            if let (Some(n), None) = (&s.diffuse, &diffuse) {
+                warn!("{name}: texture {n} not found (shader {})", s.name);
+            }
+            CarShader {
+                name: s.name.clone(),
+                masked: diffuse.as_ref().is_some_and(|(_, t)| matches!(t.format, Format::Dxt3 | Format::Dxt5)),
+                diffuse: image(diffuse, false),
+                normal: image(find(&s.normal), true),
+                specular: image(find(&s.specular), false),
+            }
+        })
+        .collect();
+
+    // Wheels from the rig; radius from the wheel mesh.
+    let wheel_meshes = v.wheel.as_deref().unwrap_or_default();
+    let wheel_radius = wheel_meshes
+        .iter()
+        .flat_map(|m| m.positions.iter())
+        .map(|p| p[2].abs().max(p[1].abs()))
+        .fold(0.0f32, f32::max)
+        .max(0.25);
+    let wheels = v
+        .wheels()
+        .map(|b| Wheel {
+            rest: Vec3::from(to_bevy(b.abs_pos)),
+            front: b.name.ends_with('f'),
+            right: b.name.contains("_r"),
+            radius: wheel_radius,
+            compression: 0.0,
+            contact: false,
+            spin: 0.0,
+            slip: 0.0,
+        })
+        .collect();
+    let (lo, hi) = (Vec3::from(to_bevy(v.body.bounds_min)), Vec3::from(to_bevy(v.body.bounds_max)));
+
+    // Rest pose, parents before children as stored.
+    let mut rest: Vec<(Transform, Mat4)> = Vec::with_capacity(v.bones.len());
+    for b in &v.bones {
+        let local = bone_local(b);
+        let parent = b.parent.map_or(Mat4::IDENTITY, |p| rest[p].1);
+        rest.push((local, parent * local.compute_matrix()));
+    }
+
+    // Body meshes: skinned (doors etc. can move) where the rig carries weights, else static.
+    let body = v
+        .body
+        .meshes
+        .iter()
+        .map(|m| {
+            let mut mesh = assets::build_mesh(m);
+            let skinned = m.weights.len() == m.positions.len();
+            if skinned {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(m.joints.clone()));
+                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, m.weights.clone());
+            }
+            CarPart { mesh, shader: m.shader, skinned }
+        })
+        .collect();
+    let wheel = wheel_meshes.iter().map(|m| CarPart { mesh: assets::build_mesh(m), shader: m.shader, skinned: false }).collect();
+    Ok(DecodedCar {
+        images: images.into_iter().collect(),
+        shaders,
+        body,
+        wheel,
+        bones: v.bones,
+        rest,
+        wheels,
+        wheel_radius,
+        bounds: (lo.min(hi), lo.max(hi)),
+    })
 }
 
 fn bone_local(b: &Bone) -> Transform {
@@ -196,7 +537,7 @@ impl Car {
 /// Load the garage's current model and spawn it with its wheels on the ground at `ground`.
 pub fn spawn_car(
     commands: &mut Commands,
-    garage: &Garage,
+    garage: &mut Garage,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -212,7 +553,7 @@ pub fn spawn_car(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_car_named(
     commands: &mut Commands,
-    garage: &Garage,
+    garage: &mut Garage,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
@@ -222,79 +563,25 @@ pub fn spawn_car_named(
     name: &str,
 ) -> Result<Entity> {
     let name = name.to_string();
-    let entry = garage.img.find(&format!("{name}.wft")).with_context(|| format!("{name}.wft"))?;
-    let v = drawable::read_vehicle(&Rsc::load(&garage.img.read(entry)?)?)?;
-    let own: HashMap<String, Texture> = match garage.img.find(&format!("{name}.wtd")) {
-        Some(e) => wtd::read(&Rsc::load(&garage.img.read(e)?)?)?.into_iter().map(|t| (t.name.to_ascii_lowercase(), t)).collect(),
-        None => HashMap::new(),
-    };
-    let paint = garage.paint.get(&name).copied().unwrap_or(Color::linear_rgb(0.08, 0.18, 0.42));
-
-    let mut image_cache: HashMap<String, Handle<Image>> = HashMap::new();
+    let model = garage.model(&name, meshes, materials, images, bindposes)?;
     let mut glass: Vec<Handle<StandardMaterial>> = Vec::new();
-    let mats: Vec<Handle<StandardMaterial>> = v
-        .body
-        .shaders
+    let mats: Vec<Handle<StandardMaterial>> = model
+        .mats
         .iter()
-        .map(|s| {
-            let tex = s.diffuse.as_ref().and_then(|n| own.get(n).or_else(|| garage.shared.get(n)).map(|t| (n, t)));
-            if let (Some(n), None) = (&s.diffuse, &tex) {
-                warn!("{name}: texture {n} not found (shader {})", s.name);
-            }
-            let handle = tex.map(|(n, t)| image_cache.entry(n.clone()).or_insert_with(|| images.add(assets::gpu_image(t))).clone());
-            let masked = tex.is_some_and(|(_, t)| matches!(t.format, Format::Dxt3 | Format::Dxt5));
-            let mut m = assets::material(handle, if masked { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque });
-            let find = |n: &Option<String>| n.as_ref().and_then(|n| own.get(n).or_else(|| garage.shared.get(n)));
-            let normal = find(&s.normal).map(|t| image_cache.entry(format!("{}#linear", t.name)).or_insert_with(|| images.add(assets::gpu_image_linear(t))).clone());
-            let specular = find(&s.specular).map(|t| image_cache.entry(t.name.clone()).or_insert_with(|| images.add(assets::gpu_image(t))).clone());
-            assets::apply_maps(&mut m, normal, specular);
-            if s.name.contains("paint") {
-                m.base_color = paint;
-                m.perceptual_roughness = 0.25;
-                m.metallic = 0.35;
-                m.reflectance = 0.6;
-            } else if s.name.contains("glass") {
-                m.alpha_mode = AlphaMode::Blend;
-                m.base_color = Color::srgba(0.6, 0.65, 0.7, 0.55);
-                m.perceptual_roughness = 0.05;
-            }
-            if s.name.contains("lightsemissive") {
-                // lamp glass: lit by its own texture, strength set by `car_lights`
-                m.emissive_texture = m.base_color_texture.clone();
-                m.emissive = LinearRgba::BLACK;
-                let h = materials.add(m);
+        .map(|m| match m {
+            CarMaterial::Shared(h) => h.clone(),
+            CarMaterial::Lamp(m) => {
+                let h = materials.add((**m).clone());
                 glass.push(h.clone());
-                return h;
+                h
             }
-            materials.add(m)
         })
         .collect();
-    let fallback = materials.add(assets::material(None, AlphaMode::Opaque));
-    let mat = |i: usize| mats.get(i).cloned().unwrap_or_else(|| fallback.clone());
+    let mat = |i: usize| mats.get(i).cloned().unwrap_or_else(|| model.fallback.clone());
 
-    // Wheels from the rig; radius from the wheel mesh.
-    let wheel_meshes = v.wheel.clone().unwrap_or_default();
-    let radius = wheel_meshes
-        .iter()
-        .flat_map(|m| m.positions.iter())
-        .map(|p| p[2].abs().max(p[1].abs()))
-        .fold(0.0f32, f32::max)
-        .max(0.25);
-    let wheels: Vec<Wheel> = v
-        .wheels()
-        .map(|b| Wheel {
-            rest: Vec3::from(to_bevy(b.abs_pos)),
-            front: b.name.ends_with('f'),
-            right: b.name.contains("_r"),
-            radius,
-            compression: 0.0,
-            contact: false,
-            spin: 0.0,
-            slip: 0.0,
-        })
-        .collect();
-    let (lo, hi) = (Vec3::from(to_bevy(v.body.bounds_min)), Vec3::from(to_bevy(v.body.bounds_max)));
-    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let wheels = model.wheels.clone();
+    let radius = model.wheel_radius;
+    let (lo, hi) = model.bounds;
     let params = match garage.handling.get(&name) {
         Some(h) => Params::from_handling(h, lo, hi),
         None => Params::fallback(lo, hi),
@@ -308,8 +595,7 @@ pub fn spawn_car_named(
     let rot = Quat::from_rotation_y(yaw);
     let body = Body { pos: ground + Vec3::Y * (ride + 0.01), rot, vel: Vec3::ZERO, ang: Vec3::ZERO, gearbox: Default::default() };
 
-    let wheel_parts: Vec<(Handle<Mesh>, Handle<StandardMaterial>)> =
-        wheel_meshes.iter().map(|m| (meshes.add(assets::build_mesh(m)), mat(m.shader))).collect();
+    let wheel_parts: Vec<(Handle<Mesh>, Handle<StandardMaterial>)> = model.wheel.iter().map(|(mesh, shader)| (mesh.clone(), mat(*shader))).collect();
 
     info!(
         "spawned {name}: {} wheels, r {radius:.2} m, {:.0} kg, drive {:.2}g bias {:.2}, top {:.0} km/h, susp {:.2} [{:.2}..{:.2}]",
@@ -327,25 +613,12 @@ pub fn spawn_car_named(
     let car_e = commands.spawn((Transform::from_translation(body.pos).with_rotation(rot), Visibility::default())).id();
 
     // Skeleton joints (doors, bonnet, boot, seats...), parents before children as stored.
-    let mut joints: Vec<(Entity, Transform, Quat)> = Vec::with_capacity(v.bones.len());
-    let mut global: Vec<Mat4> = Vec::with_capacity(v.bones.len());
+    let mut joints: Vec<(Entity, Transform, Quat)> = Vec::with_capacity(model.bones.len());
     let mut by_name: HashMap<&str, usize> = HashMap::new();
-    for (i, b) in v.bones.iter().enumerate() {
-        let local = bone_local(b);
+    for (i, (b, &(local, global))) in model.bones.iter().zip(&model.rest).enumerate() {
         let e = commands.spawn((local, CarJoint, Name::new(b.name.clone()))).id();
-        let parent_g = match b.parent {
-            Some(p) => {
-                commands.entity(joints[p].0).add_child(e);
-                global[p]
-            }
-            None => {
-                commands.entity(car_e).add_child(e);
-                Mat4::IDENTITY
-            }
-        };
-        let g = parent_g * local.compute_matrix();
-        let (_, g_rot, _) = g.to_scale_rotation_translation();
-        global.push(g);
+        commands.entity(b.parent.map_or(car_e, |p| joints[p].0)).add_child(e);
+        let (_, g_rot, _) = global.to_scale_rotation_translation();
         joints.push((e, local, g_rot));
         by_name.insert(b.name.as_str(), i);
     }
@@ -369,7 +642,7 @@ pub fn spawn_car_named(
     };
     let tilt = vis.get("car.headlight.angle", -0.2);
     let mut lamps = 0;
-    for (i, b) in v.bones.iter().enumerate() {
+    for (i, b) in model.bones.iter().enumerate() {
         let (kind, back) = if b.name.starts_with("headlight") {
             ("headlight", false)
         } else if b.name.starts_with("taillight") {
@@ -377,7 +650,7 @@ pub fn spawn_car_named(
         } else {
             continue;
         };
-        let at = global[i].to_scale_rotation_translation().2;
+        let at = model.rest[i].1.to_scale_rotation_translation().2;
         let dir = if back { Vec3::Z } else { Vec3::new(0.0, tilt.sin(), -tilt.cos()) };
         let light = spot(kind, if back { [1.0, 0.0, 0.0] } else { [1.0, 1.0, 0.8] });
         let lamp = commands.spawn((light, Transform::from_translation(at).looking_to(dir, Vec3::Y), Visibility::Hidden, CarLamp)).id();
@@ -385,27 +658,19 @@ pub fn spawn_car_named(
         lamps += 1;
     }
     if std::env::var("LIBERTY_LIGHT_DEBUG").is_ok() {
-        info!("{name}: {lamps} lights at its light bones ({:?})", v.bones.iter().filter(|b| b.name.contains("light")).map(|b| b.name.as_str()).collect::<Vec<_>>());
+        info!("{name}: {lamps} lights at its light bones ({:?})", model.bones.iter().filter(|b| b.name.contains("light")).map(|b| b.name.as_str()).collect::<Vec<_>>());
     }
     commands.entity(car_e).insert(CarLights { glass, on: false, glow: -1.0 });
 
-    let inverse = bindposes.add(SkinnedMeshInverseBindposes::from(global.iter().map(|m| m.inverse()).collect::<Vec<_>>()));
     let joint_entities: Vec<Entity> = joints.iter().map(|j| j.0).collect();
     let door = by_name.get("door_dside_f").map(|&i| joints[i]);
-    let driver_seat = by_name.get("seat_dside_f").map(|&i| Vec3::from(to_bevy(v.bones[i].abs_pos)));
+    let driver_seat = by_name.get("seat_dside_f").map(|&i| Vec3::from(to_bevy(model.bones[i].abs_pos)));
 
-    // Body meshes: skinned (doors etc. can move) where the rig carries weights, else static.
     commands.entity(car_e).with_children(|c| {
-        for m in &v.body.meshes {
-            let mut mesh = assets::build_mesh(m);
-            let skinned = m.weights.len() == m.positions.len();
-            if skinned {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(m.joints.clone()));
-                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, m.weights.clone());
-            }
-            let mut e = c.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat(m.shader))));
-            if skinned {
-                e.insert(SkinnedMesh { inverse_bindposes: inverse.clone(), joints: joint_entities.clone() });
+        for (mesh, shader, skinned) in &model.body {
+            let mut e = c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat(*shader))));
+            if *skinned {
+                e.insert(SkinnedMesh { inverse_bindposes: model.inverse.clone(), joints: joint_entities.clone() });
             }
         }
         for (idx, &at) in wheel_rest.iter().enumerate() {
@@ -540,7 +805,7 @@ pub fn car_controls(
         for (e, _, _) in &cars {
             commands.entity(e).despawn();
         }
-        match spawn_car(&mut commands, &garage, &mut meshes, &mut materials, &mut images, &mut bindposes, pos, yaw) {
+        match spawn_car(&mut commands, &mut garage, &mut meshes, &mut materials, &mut images, &mut bindposes, pos, yaw) {
             Ok(e) => {
                 if drive_it {
                     fly.driving = Some(e);
