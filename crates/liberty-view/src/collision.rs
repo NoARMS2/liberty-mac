@@ -219,6 +219,7 @@ pub fn push_out_of_walls<'a>(
     heights: &[f32],
 ) -> Vec3 {
     let mut feet = feet;
+    let mut near: Vec<(i32, i32, u32)> = Vec::new();
 
     for _pass in 0..3 {
         for &h in heights {
@@ -226,56 +227,73 @@ pub fn push_out_of_walls<'a>(
             let (cx, cz) = cell_of(sphere_center.x, sphere_center.z);
             let span = ((radius / CELL_SIZE).ceil() as i32).max(1);
 
+            // Only the cells the sphere reaches can hold a triangle it touches. (MARGIN: rounding.)
+            const MARGIN: f32 = 0.01;
+            let reach = radius + MARGIN;
+            let (rx0, rz0) = cell_of(sphere_center.x - reach, sphere_center.z - reach);
+            let (rx1, rz1) = cell_of(sphere_center.x + reach, sphere_center.z + reach);
+            let (lo, hi) = (sphere_center - Vec3::splat(reach), sphere_center + Vec3::splat(reach));
+
             for chunk in chunks.clone() {
-                // A triangle can be inserted into several overlapping cells; dedupe here so a
-                // wide triangle isn't pushed against twice in one sphere/pass.
-                let mut seen: HashSet<u32> = HashSet::new();
-                for dx in -span..=span {
-                    for dz in -span..=span {
-                        for &idx in chunk.cell(cx + dx, cz + dz) {
-                            if !seen.insert(idx) {
-                                continue;
-                            }
+                near.clear();
+                for x in rx0.max(cx - span)..=rx1.min(cx + span) {
+                    for z in rz0.max(cz - span)..=rz1.min(cz + span) {
+                        for &idx in chunk.cell(x, z) {
                             let [a, b, c] = chunk.tris[idx as usize];
-                            let normal = (b - a).cross(c - a).normalize_or_zero();
-                            if normal.y.abs() >= 0.7 {
+                            let (min, max) = (a.min(b).min(c), a.max(b).max(c));
+                            if min.cmpgt(hi).any() || max.cmplt(lo).any() {
                                 continue;
                             }
+                            // the first cell of the (2 span + 1)² block round the sphere it is in
+                            let first = cell_of(min.x, min.z);
+                            near.push((first.0.max(cx - span), first.1.max(cz - span), idx));
+                        }
+                    }
+                }
+                // A triangle can be in several cells: push against it once. Sorted in the order a
+                // walk over the whole block meets them, so the pushes always add up the same way.
+                near.sort_unstable();
+                near.dedup();
 
-                            let closest = closest_point_on_triangle(sphere_center, a, b, c);
-                            let delta = sphere_center - closest;
-                            let dist = delta.length();
-                            if dist >= radius || dist < 1e-8 {
-                                // If exactly on the surface, try to push along the triangle's
-                                // horizontal normal component instead of doing nothing.
-                                if dist < 1e-8 {
-                                    let horiz = Vec3::new(normal.x, 0.0, normal.z);
-                                    if horiz.length() > 1e-6 {
-                                        let push = horiz.normalize() * radius;
-                                        feet.x += push.x;
-                                        feet.z += push.z;
-                                    }
-                                }
-                                continue;
-                            }
+                for &(_, _, idx) in &near {
+                    let [a, b, c] = chunk.tris[idx as usize];
+                    let normal = (b - a).cross(c - a).normalize_or_zero();
+                    if normal.y.abs() >= 0.7 {
+                        continue;
+                    }
 
-                            let overlap = radius - dist;
-                            let horiz = Vec3::new(delta.x, 0.0, delta.z);
-                            let horiz_len = horiz.length();
-                            if horiz_len > 1e-6 {
-                                let push = horiz / horiz_len * overlap;
+                    let closest = closest_point_on_triangle(sphere_center, a, b, c);
+                    let delta = sphere_center - closest;
+                    let dist = delta.length();
+                    if dist >= radius || dist < 1e-8 {
+                        // If exactly on the surface, try to push along the triangle's
+                        // horizontal normal component instead of doing nothing.
+                        if dist < 1e-8 {
+                            let horiz = Vec3::new(normal.x, 0.0, normal.z);
+                            if horiz.length() > 1e-6 {
+                                let push = horiz.normalize() * radius;
                                 feet.x += push.x;
                                 feet.z += push.z;
-                            } else {
-                                // Directly above/below the closest point in XZ: fall back to the
-                                // triangle normal's XZ direction, or skip if that's ~zero too.
-                                let horiz_n = Vec3::new(normal.x, 0.0, normal.z);
-                                if horiz_n.length() > 1e-6 {
-                                    let push = horiz_n.normalize() * overlap;
-                                    feet.x += push.x;
-                                    feet.z += push.z;
-                                }
                             }
+                        }
+                        continue;
+                    }
+
+                    let overlap = radius - dist;
+                    let horiz = Vec3::new(delta.x, 0.0, delta.z);
+                    let horiz_len = horiz.length();
+                    if horiz_len > 1e-6 {
+                        let push = horiz / horiz_len * overlap;
+                        feet.x += push.x;
+                        feet.z += push.z;
+                    } else {
+                        // Directly above/below the closest point in XZ: fall back to the
+                        // triangle normal's XZ direction, or skip if that's ~zero too.
+                        let horiz_n = Vec3::new(normal.x, 0.0, normal.z);
+                        if horiz_n.length() > 1e-6 {
+                            let push = horiz_n.normalize() * overlap;
+                            feet.x += push.x;
+                            feet.z += push.z;
                         }
                     }
                 }
