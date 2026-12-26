@@ -30,22 +30,63 @@ pub struct Chol {
 
 impl Chol {
     pub fn new(m: &Mat) -> Chol {
+        // Column by column, each taken off everything to its right as soon as it's known: the same
+        // sums in the same order as the textbook row version, but in loops the compiler can
+        // vectorise. Only the lower triangle of `m` is read.
         let n = m.n;
         let mut l = vec![0.0; n * n];
         for i in 0..n {
-            for j in 0..=i {
-                let mut s = m.at(i, j);
-                for k in 0..j {
-                    s -= l[i * n + k] * l[j * n + k];
-                }
-                if i == j {
-                    l[i * n + i] = s.max(1e-12).sqrt();
-                } else {
-                    l[i * n + j] = s / l[j * n + j];
+            l[i * n..=i * n + i].copy_from_slice(&m.a[i * n..=i * n + i]);
+        }
+        let mut col = vec![0.0; n];
+        for k in 0..n {
+            let d = l[k * n + k].max(1e-12).sqrt();
+            l[k * n + k] = d;
+            for i in k + 1..n {
+                col[i] = l[i * n + k] / d;
+                l[i * n + k] = col[i];
+            }
+            for i in k + 1..n {
+                let c = col[i];
+                for (x, y) in l[i * n + k + 1..=i * n + i].iter_mut().zip(&col[k + 1..=i]) {
+                    *x -= c * y;
                 }
             }
         }
         Chol { n, l }
+    }
+
+    /// Solves A X = B for `m` right-hand sides at once, in place: `b[i * m + r]` is row i of the
+    /// r-th. The same arithmetic as `solve` on each.
+    pub fn solve_many(&self, b: &mut [f64], m: usize) {
+        let n = self.n;
+        if m == 0 {
+            return;
+        }
+        for i in 0..n {
+            let (done, rest) = b.split_at_mut(i * m);
+            let row = &mut rest[..m];
+            for (k, y) in done.chunks_exact(m).enumerate() {
+                let c = self.l[i * n + k];
+                for (x, y) in row.iter_mut().zip(y) {
+                    *x -= c * y;
+                }
+            }
+            let d = self.l[i * n + i];
+            row.iter_mut().for_each(|x| *x /= d);
+        }
+        for i in (0..n).rev() {
+            let (head, done) = b.split_at_mut((i + 1) * m);
+            let row = &mut head[i * m..];
+            for (k, y) in done.chunks_exact(m).enumerate() {
+                let c = self.l[(i + 1 + k) * n + i];
+                for (x, y) in row.iter_mut().zip(y) {
+                    *x -= c * y;
+                }
+            }
+            let d = self.l[i * n + i];
+            row.iter_mut().for_each(|x| *x /= d);
+        }
     }
 
     /// Solves A x = b.

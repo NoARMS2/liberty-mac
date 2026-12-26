@@ -167,14 +167,21 @@ fn closest_on_tri(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> (DVec3, bool) {
 /// ground faces (a sphere that sank through a floor is pushed up, not down).
 pub fn generate(body: &Body, colliders: &[Collider], tris: &[Tri], boxes: &[MovingBox], up: DVec3) -> Vec<Touch> {
     let mut out = Vec::new();
-    for c in colliders {
-        let lp = body.pose[c.link];
-        for (centre, r) in spheres(c, &lp) {
+    let sampled: Vec<(&Collider, Vec<(DVec3, f64)>)> = colliders.iter().map(|c| (c, spheres(c, &body.pose[c.link]))).collect();
+    // most of the triangles handed in are nowhere near the body: leave those out once, up front
+    let (mut all_lo, mut all_hi) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+    for (centre, r) in sampled.iter().flat_map(|s| &s.1) {
+        all_lo = all_lo.min(centre - DVec3::splat(r + SINK_REACH));
+        all_hi = all_hi.max(centre + DVec3::splat(r + SINK_REACH));
+    }
+    let near: Vec<&Tri> = tris.iter().filter(|t| !(t.hi.cmplt(all_lo).any() || t.lo.cmpgt(all_hi).any())).collect();
+    for (c, spheres) in sampled {
+        for (centre, r) in spheres {
             let mut mine: Vec<Touch> = Vec::new();
             // look a little past the sphere so one that already sank through a face is still found
             let lo = centre - DVec3::splat(r + SINK_REACH);
             let hi = centre + DVec3::splat(r + SINK_REACH);
-            for t in tris {
+            for t in &near {
                 if t.hi.x < lo.x || t.lo.x > hi.x || t.hi.y < lo.y || t.lo.y > hi.y || t.hi.z < lo.z || t.lo.z > hi.z {
                     continue;
                 }

@@ -12,7 +12,7 @@
 
 use glam::{DMat3, DQuat, DVec3};
 
-use crate::linalg::{dot, Chol, Mat};
+use crate::linalg::{Chol, Mat};
 
 /// A rigid transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +131,8 @@ pub struct Body {
     pub com: Vec<DVec3>,
     pub omega: Vec<DVec3>,
     pub vcom: Vec<DVec3>,
+    /// Per link: its joint's parent-side frame in world, as (origin, axes).
+    joint_world: Vec<(DVec3, [DVec3; 3])>,
     dof: Vec<usize>,
     ndof: usize,
     /// Per link: itself and its joint ancestors (not the root), child first.
@@ -197,6 +199,7 @@ impl Body {
             com: vec![DVec3::ZERO; n],
             omega: vec![DVec3::ZERO; n],
             vcom: vec![DVec3::ZERO; n],
+            joint_world: vec![(DVec3::ZERO, [DVec3::X, DVec3::Y, DVec3::Z]); n],
             dof,
             ndof,
             chain,
@@ -249,6 +252,7 @@ impl Body {
             let j = self.joint(i).clone();
             let p = j.parent;
             let w1 = self.pose[p].mul(&j.frame_parent);
+            self.joint_world[i] = (w1.pos, [w1.rot * DVec3::X, w1.rot * DVec3::Y, w1.rot * DVec3::Z]);
             let rot = (w1.rot * self.q[i] * j.frame_child.rot.inverse()).normalize();
             let pos = w1.pos - rot * j.frame_child.pos;
             self.pose[i] = Pose { pos, rot };
@@ -280,19 +284,15 @@ impl Body {
             out.push((3 + k, e, e.cross(r0)));
         }
         for &c in &self.chain[i] {
-            let w1 = self.joint_frame_parent(c);
+            let (at, axes) = &self.joint_world[c];
             let d = self.dof[c];
             match self.joint(c).kind {
                 JointKind::Ball => {
-                    for k in 0..3 {
-                        let e = w1.rot * axis(k);
-                        out.push((d + k, e, e.cross(x - w1.pos)));
+                    for (k, &e) in axes.iter().enumerate() {
+                        out.push((d + k, e, e.cross(x - at)));
                     }
                 }
-                JointKind::Hinge(k) => {
-                    let e = w1.rot * axis(k);
-                    out.push((d, e, e.cross(x - w1.pos)));
-                }
+                JointKind::Hinge(k) => out.push((d, axes[k], axes[k].cross(x - at))),
             }
         }
         out
@@ -333,7 +333,7 @@ impl Body {
         }
     }
 
-    /// Joint-space mass matrix.
+    /// Joint-space mass matrix (lower triangle only: it's symmetric).
     fn mass_matrix(&self) -> Mat {
         let mut m = Mat::zeros(self.ndof);
         for i in 0..self.links.len() {
@@ -343,7 +343,9 @@ impl Body {
             for &(da, aa, la) in &cols {
                 let ia = iw * aa;
                 for &(db, ab, lb) in &cols {
-                    m.add(da, db, mass * la.dot(lb) + ab.dot(ia));
+                    if db <= da {
+                        m.add(da, db, mass * la.dot(lb) + ab.dot(ia));
+                    }
                 }
             }
         }
@@ -443,33 +445,49 @@ impl Body {
         let mut vel: Vec<f64> = v.iter().zip(&udot).map(|(x, y)| x + h * y).collect();
 
         // contacts: sequential impulses on A
+        // three rows each: along the normal and two tangents. Every row's impulse response comes
+        // from one solve with all of them side by side.
         struct Row {
-            j: Vec<f64>,
+            /// The dofs that move the contact point, in order, and by how much.
+            j: Vec<(usize, f64)>,
             w: Vec<f64>,
             eff: f64,
         }
-        let row = |this: &Body, c: &Contact, dir: DVec3| {
-            let mut jr = vec![0.0; this.ndof];
-            for (d, ang, lin) in this.cols(c.link, c.point) {
-                let _ = ang;
-                jr[d] += lin.dot(dir);
+        let along = |j: &[(usize, f64)], v: &[f64]| j.iter().map(|&(d, x)| x * v[d]).sum::<f64>();
+        let dirs: Vec<[DVec3; 3]> = contacts
+            .iter()
+            .map(|c| {
+                let t1 = c.normal.any_orthonormal_vector();
+                [c.normal, t1, c.normal.cross(t1)]
+            })
+            .collect();
+        let m = 3 * contacts.len();
+        let mut side_by_side = vec![0.0; self.ndof * m];
+        let mut rows: Vec<Row> = Vec::with_capacity(m);
+        for (c, dirs) in contacts.iter().zip(&dirs) {
+            let mut cols = self.cols(c.link, c.point);
+            cols.sort_unstable_by_key(|x| x.0);
+            for dir in dirs {
+                let j: Vec<(usize, f64)> = cols.iter().map(|&(d, _, lin)| (d, lin.dot(*dir))).collect();
+                for &(d, x) in &j {
+                    side_by_side[d * m + rows.len()] = x;
+                }
+                rows.push(Row { j, w: Vec::new(), eff: 0.0 });
             }
-            let w = chol.solve(&jr);
-            let e = dot(&jr, &w);
-            Row { j: jr, w, eff: if e > 1e-12 { 1.0 / e } else { 0.0 } }
-        };
-        let mut rows = Vec::with_capacity(contacts.len());
-        for c in contacts {
-            let t1 = c.normal.any_orthonormal_vector();
-            let t2 = c.normal.cross(t1);
-            let goal = if c.depth > SLOP { (BAUMGARTE * (c.depth - SLOP) / h).min(MAX_PUSH) } else { 0.0 };
-            rows.push((row(self, c, c.normal), row(self, c, t1), row(self, c, t2), goal, t1, t2));
+        }
+        chol.solve_many(&mut side_by_side, m);
+        for (r, row) in rows.iter_mut().enumerate() {
+            row.w = (0..self.ndof).map(|d| side_by_side[d * m + r]).collect();
+            let e = along(&row.j, &row.w);
+            row.eff = if e > 1e-12 { 1.0 / e } else { 0.0 };
         }
         let mut lam = vec![[0.0f64; 3]; contacts.len()];
         for _ in 0..ITERATIONS {
             for (ci, c) in contacts.iter().enumerate() {
-                let (rn, r1, r2, goal, t1, t2) = &rows[ci];
-                let vn = dot(&rn.j, &vel) - c.normal.dot(c.other_vel);
+                let [rn, r1, r2] = &rows[3 * ci..3 * ci + 3] else { unreachable!() };
+                let [_, t1, t2] = &dirs[ci];
+                let goal = if c.depth > SLOP { (BAUMGARTE * (c.depth - SLOP) / h).min(MAX_PUSH) } else { 0.0 };
+                let vn = along(&rn.j, &vel) - c.normal.dot(c.other_vel);
                 let new = (lam[ci][0] + rn.eff * (goal - vn)).max(0.0);
                 let d = new - lam[ci][0];
                 lam[ci][0] = new;
@@ -478,7 +496,7 @@ impl Body {
                 }
                 let cap = c.friction * lam[ci][0];
                 for (slot, r, t) in [(1, r1, t1), (2, r2, t2)] {
-                    let vt = dot(&r.j, &vel) - t.dot(c.other_vel);
+                    let vt = along(&r.j, &vel) - t.dot(c.other_vel);
                     let new = (lam[ci][slot] - r.eff * vt).clamp(-cap, cap);
                     let d = new - lam[ci][slot];
                     lam[ci][slot] = new;
