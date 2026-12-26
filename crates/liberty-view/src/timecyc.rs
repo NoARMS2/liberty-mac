@@ -202,12 +202,12 @@ impl TimeCycle {
 /// materials when the strength actually changes (each touch re-uploads them).
 pub fn apply_glow(
     tc: Res<TimeCycle>,
-    cache: Option<Res<crate::stream::Cache>>,
+    cache: Option<ResMut<crate::stream::Cache>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut last: Local<(f32, usize, f32)>,
+    mut last: Local<(f32, f32)>,
 ) {
     let _slow = crate::SlowGuard::new("timecyc::apply_glow");
-    let Some(cache) = cache else { return };
+    let Some(mut cache) = cache else { return };
     let dark = (-(tc.sun_height()) * 4.0 + 0.3).clamp(0.0, 1.0);
     // Self-lit surfaces are part of the lit picture in IV, so they get the same exposure as
     // everything else (Bevy doesn't expose emissive light by itself). IV's self-lit shaders output
@@ -215,11 +215,17 @@ pub fn apply_glow(
     // day/night factor): the multiplier is read from each material. Not done: the vertex colour,
     // and IV's plain gta_emissive is not lit by anything else, ours still is.
     let k = tc.exposure_k();
-    let changed = (dark - last.0).abs() > 0.02 || cache.glow.len() != last.1 || (k - last.2).abs() > 0.02 * k;
-    if !changed {
+    let changed = (dark - last.0).abs() > 0.02 || (k - last.1).abs() > 0.02 * k;
+    if !changed && cache.glow_new.is_empty() {
         return;
     }
-    *last = (dark, cache.glow.len(), k);
+    // an area loading brings materials over many frames: those are lit alone, the rest only when
+    // the light changes
+    let new = std::mem::take(&mut cache.glow_new);
+    if changed {
+        *last = (dark, k);
+    }
+    let (dark, k) = *last;
     if std::env::var("LIBERTY_LIGHT_DEBUG").is_ok() {
         let mut by: std::collections::BTreeMap<String, usize> = Default::default();
         for (_, glow) in &cache.glow {
@@ -227,7 +233,7 @@ pub fn apply_glow(
         }
         info!("glow: {} self-lit materials, k {k:.3}, dark {dark:.2}: {by:?}", cache.glow.len());
     }
-    for (id, glow) in &cache.glow {
+    for (id, glow) in if changed { &cache.glow } else { &new } {
         let strength = match glow {
             crate::assets::Glow::Always(m) => *m as f32 / 100.0 * k,
             crate::assets::Glow::Night(m) => *m as f32 / 100.0 * k * dark,

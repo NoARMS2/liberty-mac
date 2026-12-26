@@ -6,10 +6,13 @@
 //! turned so the camera's heading is up, inside the ring, with the health arc on the left.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::path::PathBuf;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
+use bevy::tasks::futures_lite::future;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use rage::wtd::{self, Format, Texture};
 use rage::{Img, Key, Resource as Rsc};
@@ -84,9 +87,11 @@ fn image(w: usize, h: usize, px: Vec<u8>) -> Image {
 
 #[derive(Resource)]
 pub struct Hud {
-    tiles_img: Option<Img>,
+    tiles_img: Option<Arc<Img>>,
     /// Decoded radar tiles by index (None: that tile is open water, there is no file).
     tiles: HashMap<usize, Option<Rgba>>,
+    /// Tiles near the radar's edge, being decoded in the background.
+    loading: HashMap<usize, Task<Option<Rgba>>>,
     ring_back: Option<Rgba>,
     ring_front: Option<Rgba>,
     radar: Handle<Image>,
@@ -113,8 +118,9 @@ pub fn setup(mut commands: Commands, src: Res<HudSource>, mut images: ResMut<Ass
     }
     let radar = images.add(image(N, N, vec![0; N * N * 4]));
     let hud = Hud {
-        tiles_img: Img::open(&src.root.join("pc/models/cdimages/radar.img"), &src.key).ok(),
+        tiles_img: Img::open(&src.root.join("pc/models/cdimages/radar.img"), &src.key).ok().map(Arc::new),
         tiles: HashMap::new(),
+        loading: HashMap::new(),
         ring_back: art.get("radarringback").and_then(rgba),
         ring_front: art.get("radarringfront").and_then(rgba),
         radar: radar.clone(),
@@ -207,6 +213,13 @@ pub fn weapon_hud(
     }
 }
 
+/// A radar tile, decoded (None: open water).
+fn radar_tile(img: &Img, i: usize) -> Option<Rgba> {
+    let e = img.find(&format!("radar{i:02}.wtd"))?;
+    let res = Rsc::load(&img.read(e).ok()?).ok()?;
+    wtd::read(&res).ok()?.first().and_then(rgba)
+}
+
 /// Draw the radar: the map around the player with the camera's heading up, the ring, the health
 /// arc (always full: nothing hurts Niko yet), and his arrow.
 pub fn radar(
@@ -235,12 +248,25 @@ pub fn radar(
     for (dx, dy) in [(-reach, -reach), (reach, -reach), (-reach, reach), (reach, reach), (0.0, 0.0)] {
         if let Some(i) = tile_of(px + dx, py + dy) {
             if !hud.tiles.contains_key(&i) {
-                let tile = hud.tiles_img.as_ref().and_then(|img| {
-                    let e = img.find(&format!("radar{i:02}.wtd"))?;
-                    let res = Rsc::load(&img.read(e).ok()?).ok()?;
-                    wtd::read(&res).ok()?.first().and_then(rgba)
-                });
+                // normally ready since it came near; the first ones and after a jump, decoded here
+                // (not waited for: the background threads may be busy with an area)
+                let done = hud.loading.remove(&i).and_then(|mut task| block_on(future::poll_once(&mut task)));
+                let tile = match done {
+                    Some(tile) => tile,
+                    None => hud.tiles_img.as_ref().and_then(|img| radar_tile(img, i)),
+                };
                 hud.tiles.insert(i, tile);
+            }
+        }
+    }
+    // the next ones, well before the radar reaches them
+    let ahead = reach + TILE_M * 0.5;
+    for (dx, dy) in [(-ahead, -ahead), (0.0, -ahead), (ahead, -ahead), (-ahead, 0.0), (ahead, 0.0), (-ahead, ahead), (0.0, ahead), (ahead, ahead)] {
+        if let Some(i) = tile_of(px + dx, py + dy) {
+            if !hud.tiles.contains_key(&i) && !hud.loading.contains_key(&i) {
+                if let Some(img) = hud.tiles_img.clone() {
+                    hud.loading.insert(i, AsyncComputeTaskPool::get().spawn(async move { radar_tile(&img, i) }));
+                }
             }
         }
     }

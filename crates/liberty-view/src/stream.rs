@@ -120,6 +120,8 @@ pub struct Cache {
     materials: HashMap<(MatKey, bool, assets::Glow), Handle<StandardMaterial>>,
     /// Self-lit materials, for the time of day to turn up or down.
     pub glow: Vec<(AssetId<StandardMaterial>, assets::Glow)>,
+    /// The ones of those not lit yet (`timecyc::apply_glow` empties it).
+    pub glow_new: Vec<(AssetId<StandardMaterial>, assets::Glow)>,
     /// Textures released since the last `forget_released` (their materials go then, in one pass).
     released: HashSet<ImageKey>,
 }
@@ -273,6 +275,7 @@ fn integrate(
                     .clone();
                 if fresh && glow != assets::Glow::None {
                     cache.glow.push((mat.id(), glow));
+                    cache.glow_new.push((mat.id(), glow));
                 }
                 (meshes.add(mesh), mat)
             })
